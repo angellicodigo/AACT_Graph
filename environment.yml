@@ -1,0 +1,12 @@
+name: aact
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.11
+  - psycopg2
+  - python-dotenv
+  - networkx
+  - matplotlib
+  - requests
+  - pandas
+  - ipykernel
