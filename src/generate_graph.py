@@ -8,15 +8,9 @@ import random
 import sys
 from typing import Iterable, Mapping, Optional, Sequence
 from datetime import datetime
-import dotenv
+from dotenv import load_dotenv, find_dotenv
 import networkx as nx
 import requests
-
-# Ensure src directory is available in sys.path regardless of execution working directory
-SRC_DIR = Path(__file__).resolve().parent
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
-
 from extract import get_trial_conditions, get_trial_interventions, sample_trials
 from logger import PipelineLogger
 from rxnav import batch_resolve_rxnorm
@@ -87,7 +81,7 @@ def generate_graph(
 
     If n is omitted (None), all matching trials are selected and processed.
     """
-    dotenv.load_dotenv(".env")
+    load_dotenv(find_dotenv())
 
     seed = random_seed if random_seed is not None else int(os.getenv("RANDOM_SEED"))
 
