@@ -9,11 +9,12 @@ import sys
 from typing import Iterable, Mapping, Optional, Sequence
 from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
+from loguru import logger
 import networkx as nx
 import requests
+
 from extract import get_trial_conditions, get_trial_interventions, sample_trials
-from logger import PipelineLogger
-from rxnav import batch_resolve_rxnorm
+from rxnav import resolve_single_drug
 
 # TODO: Figure out what to do with COMBINATION_PRODUCT
 CANDIDATE_DRUG_TYPES = frozenset(
@@ -25,6 +26,74 @@ CANDIDATE_DRUG_TYPES = frozenset(
         "OTHER"
     }
 )
+
+
+def configure_logging(to_log: bool, output_dir: Path) -> Optional[Path]:
+    """Configures Loguru handlers based on to_log parameter.
+
+    If to_log is False, all handlers are removed so no logs are emitted.
+    If to_log is True, logs are written to both stderr and a timestamped file.
+    """
+    logger.remove()
+    if not to_log:
+        return None
+
+    log_path = output_dir / f"{datetime.now().strftime('%Y%m%d%H%M%S')}.log"
+    logger.add(
+        sys.stderr,
+        level="INFO",
+        format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | {message}",
+    )
+    logger.add(
+        log_path,
+        level="DEBUG",
+        format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}",
+        encoding="utf-8",
+    )
+    return log_path
+
+
+def resolve_and_log_trials(
+    selected_ncts: Sequence[str],
+    trial_drugs: Sequence[tuple[str, str, str]],
+    session: requests.Session,
+    max_entries: int = 100,
+) -> dict[str, Optional[dict[str, Optional[str]]]]:
+    """Resolves interventions to RxCUIs per trial, caching results and logging each trial upon completion."""
+    drugsByNct: dict[str, list[tuple[str, str]]] = {}
+    for nct, raw_name, itype in trial_drugs:
+        drugsByNct.setdefault(nct, []).append((raw_name, itype))
+
+    resolutionByDrugName: dict[str, Optional[dict[str, Optional[str]]]] = {}
+    total_trials = len(selected_ncts)
+
+    for idx, nct in enumerate(selected_ncts, start=1):
+        nct_drugs = drugsByNct.get(nct, [])
+        resolved_summaries: list[str] = []
+
+        for raw_name, itype in nct_drugs:
+            if raw_name not in resolutionByDrugName:
+                resolutionByDrugName[raw_name] = resolve_single_drug(
+                    raw_name, session=session, maxEntries=max_entries
+                )
+
+            match_data = resolutionByDrugName.get(raw_name)
+            type_prefix = f"[{itype}] " if itype else ""
+            if match_data and match_data.get("rxcui"):
+                rxcui = match_data["rxcui"]
+                cname = match_data.get("name") or raw_name
+                score = match_data.get("score")
+                resolved_summaries.append(f"{type_prefix}{raw_name} -> RxCUI:{rxcui} ({cname}, score={score})")
+            else:
+                resolved_summaries.append(f"{type_prefix}{raw_name} -> [NO RXCUI]")
+
+        if resolved_summaries:
+            details = "; ".join(resolved_summaries)
+            logger.info(f"[{idx}/{total_trials}] Trial {nct} processed: {len(nct_drugs)} drug(s) -> {details}")
+        else:
+            logger.info(f"[{idx}/{total_trials}] Trial {nct} processed: 0 candidate drug interventions")
+
+    return resolutionByDrugName
 
 
 def assemble_graph(
@@ -75,80 +144,79 @@ def generate_graph(
     study_types: tuple[str, ...] = ("INTERVENTIONAL",),
     statuses: Optional[tuple[str, ...]] = ("COMPLETED",),
     random_seed: Optional[int] = None,
-    export: bool = True,
+    toExport: bool = True,
+    toLog: bool=False,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
     If n is omitted (None), all matching trials are selected and processed.
+    If to_log (or toLog) is False (the default), all logging is suppressed.
     """
+    if toLog is not None:
+        to_log = toLog
+
     load_dotenv(find_dotenv())
 
-    seed = random_seed if random_seed is not None else int(os.getenv("RANDOM_SEED"))
-
-    data_dir_str = os.getenv("AACT_DATA_DIR")
-    data_dir = Path(data_dir_str).expanduser().resolve()
-    output_dir_str = os.getenv("GRAPH_OUTPUT_PATH")
-    output_dir = Path(output_dir_str).expanduser().resolve()
+    seed = random_seed if random_seed is not None else int(os.getenv("RANDOM_SEED", 42))
+    data_dir = Path(os.getenv("AACT_DATA_DIR"))
+    output_dir = Path(os.getenv("GRAPH_OUTPUT_PATH"))
     if output_dir.suffix:
         output_dir = output_dir.parent
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    log_path = output_dir / f"{datetime.now().strftime("%Y%m%d%H%M%S")}.log"
-    logger = PipelineLogger(log_path)
+    log_path = configure_logging(toLog, output_dir)
     rng = random.Random(seed)
 
     # 1. Select or sample trials
-    if n is not None:
-        logger.log_stage(f"Sampling n={n} trials (seed={seed})...")
-    else:
-        logger.log_stage("Scanning and selecting all matching trials...")
+    logger.info(
+        f"Sampling n={n} trials (seed={seed})..."
+        if n is not None
+        else "Scanning and selecting all matching trials..."
+    )
 
     studies_file = data_dir / "studies.txt"
     selected_ncts = sample_trials(n, study_types, statuses, studies_file, rng)
 
     if n is None:
-        logger.log_stage(f"Selected all {len(selected_ncts)} eligible trials.")
+        logger.info(f"Selected all {len(selected_ncts)} eligible trials.")
+    else:
+        logger.info(f"Selected {len(selected_ncts)} sampled trials.")
 
-    # 2. Extract interventions & resolve via RxNorm (single-level thread pool)
-    logger.log_stage("Extracting interventions and resolving RxCUIs via RxNav API...")
+    # 2. Extract interventions & resolve via RxNorm (trial-by-trial live logging with maxEntries=100)
+    logger.info("Extracting interventions and resolving RxCUIs via RxNav API (maxEntries=100)...")
     interventions_file = data_dir / "interventions.txt"
     trial_all_ints = get_trial_interventions(selected_ncts, interventions_file)
 
-    # item[2] is intervention_type. From interventions.txt, there are 11 unique intervention types
-    # BEHAVIORAL, BIOLOGICAL, COMBINATION_PRODUCT, DEVICE, DIAGNOSTIC_TEST, DIETARY_SUPPLEMENT, DRUG,
-    # GENTIC, PROCEDURE, RADIATION, and OTHER
     trial_drugs = [item for item in trial_all_ints if not item[2] or item[2] in CANDIDATE_DRUG_TYPES]
-    unique_drug_names = {item[1] for item in trial_drugs}
 
     with requests.Session() as session:
-        resolved_rxnorm = batch_resolve_rxnorm(
-            unique_drug_names, session=session
+        resolved_rxnorm = resolve_and_log_trials(
+            selected_ncts, trial_drugs, session=session, max_entries=100
         )
 
     # 3. Extract conditions (MeSH with fallback)
-    logger.log_stage("Extracting conditions (MeSH browse with raw condition fallback)...")
+    logger.info("Extracting conditions (MeSH browse with raw condition fallback)...")
     browse_file = data_dir / "browse_conditions.txt"
     raw_cond_file = data_dir / "conditions.txt"
     trial_conditions, mesh_conditions, raw_conditions = get_trial_conditions(
-        selected_ncts, browse_file, raw_cond_file
+        set(selected_ncts), browse_file, raw_cond_file
     )
 
     # 4. Assemble graph
-    logger.log_stage("Assembling NetworkX graph...")
+    logger.info("Assembling NetworkX graph...")
     graph = assemble_graph(selected_ncts, trial_drugs, trial_conditions, resolved_rxnorm)
 
-    # 5. Comprehensive audit logging
-    logger.log_trial_details(
-        selected_ncts, trial_all_ints, mesh_conditions, raw_conditions, resolved_rxnorm
+    # 5. Summary logging
+    logger.info(
+        f"Graph Generation Summary: Total Nodes: {graph.number_of_nodes()} | Total Edges: {graph.number_of_edges()}"
     )
-    logger.log_summary(graph.number_of_nodes(), graph.number_of_edges())
 
     # 6. Export serialized graph if requested
-    if export:
+    if toExport:
         pickle_path = output_dir / "aact_graph.pkl"
         with open(pickle_path, "wb") as f:
             pickle.dump(graph, f, protocol=pickle.HIGHEST_PROTOCOL)
-        logger.log_stage(f"Saved graph pickle to: {pickle_path}")
+        logger.info(f"Saved graph pickle to: {pickle_path}")
 
     return graph
 
@@ -186,6 +254,14 @@ if __name__ == "__main__":
         dest="export",
         help="Skip saving graph to pickle file",
     )
+    parser.add_argument(
+        "--toLog",
+        "--log",
+        action="store_true",
+        dest="to_log",
+        default=False,
+        help="Enable pipeline logging and per-trial output to console and file (default: False)",
+    )
 
     args = parser.parse_args()
 
@@ -194,5 +270,6 @@ if __name__ == "__main__":
         study_types=tuple(args.study_types),
         statuses=tuple(args.statuses) if args.statuses else None,
         random_seed=args.seed,
-        export=args.export,
+        toExport=args.export,
+        toLog=args.to_log,
     )

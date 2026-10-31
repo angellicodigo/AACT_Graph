@@ -9,4 +9,6 @@ dependencies:
   - matplotlib
   - requests
   - pandas
+  - pyarrow
+  - loguru
   - ipykernel

@@ -24,7 +24,8 @@ def sample_trials(
         studies_file,
         sep="|",
         usecols=["nct_id", "study_type", "overall_status"],
-        dtype=str
+        dtype=str,
+        engine="pyarrow",
     )
 
     allowed_types = {s.strip().upper() for s in study_types}
@@ -57,7 +58,8 @@ def get_trial_interventions(
         interventions_file,
         sep="|",
         usecols=["nct_id", "name", "intervention_type"],
-        dtype=str
+        dtype=str,
+        engine="pyarrow",
     )
 
     matched = df[df["nct_id"].isin(ncts)].dropna(subset=["name"])
@@ -92,7 +94,8 @@ def get_trial_conditions(
         browse_conditions_file,
         sep="|",
         usecols=["nct_id", "mesh_term", "mesh_type"],
-        dtype=str
+        dtype=str,
+        engine="pyarrow",
     )
 
     matched_mesh = df_browse[
@@ -112,7 +115,8 @@ def get_trial_conditions(
             raw_conditions_file,
             sep="|",
             usecols=["nct_id", "name"],
-            dtype=str
+            dtype=str,
+            engine="pyarrow",
         )
         matched_raw = df_raw[df_raw["nct_id"].isin(ncts)].dropna(subset=["name"])
         raw_conditions = [
