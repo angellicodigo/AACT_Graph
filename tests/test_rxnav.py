@@ -16,16 +16,15 @@ from typing import Any, Optional, Sequence
 from loguru import logger
 from requests.adapters import HTTPAdapter
 
-# Add src to module search path
-repo_root = Path(__file__).resolve().parent
+repo_root = Path(__file__).resolve().parent.parent
 src_dir = repo_root / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
+from rxnav import getApproximateMatch, session
 from read_aact import sample_trials
 from clinical_trial import get_trial_interventions
 from generate_graph import CANDIDATE_DRUG_TYPES
-from rxnav import getApproximateMatch, session
 
 # Fallback realistic intervention strings if AACT flat files are not available
 FALLBACK_REALISTIC_DRUGS: tuple[str, ...] = (
