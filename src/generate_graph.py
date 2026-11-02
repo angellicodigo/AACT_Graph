@@ -13,7 +13,7 @@ from loguru import logger
 import networkx as nx
 from read_aact import sample_trials
 from clinical_trial import get_trial_conditions, get_trial_interventions
-from rxnav import batch_resolve_rxnorm, resolve_single_drug
+from rxnav import getApproximateMatch
 
 # TODO: Figure out what to do with COMBINATION_PRODUCT
 CANDIDATE_DRUG_TYPES = frozenset(
@@ -125,10 +125,7 @@ def resolve_and_log_trials(
             cond_list.append(cond_name)
 
     all_drug_names = [raw_name for _, raw_name, _ in trial_drugs]
-    resolutionByDrugName = batch_resolve_rxnorm(
-        all_drug_names,
-        max_entries=max_entries,
-    )
+    resolutionByDrugName = getApproximateMatch(all_drug_names, maxEntries=max_entries)
 
     total_trials = len(selected_ncts)
     for idx, nct in enumerate(selected_ncts, start=1):
