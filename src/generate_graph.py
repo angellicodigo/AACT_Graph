@@ -12,7 +12,6 @@ from dotenv import load_dotenv, find_dotenv
 from loguru import logger
 import networkx as nx
 import requests
-
 from extract import get_trial_conditions, get_trial_interventions, sample_trials
 from rxnav import resolve_single_drug
 
@@ -28,7 +27,7 @@ CANDIDATE_DRUG_TYPES = frozenset(
 )
 
 
-def configure_logging(to_log: bool, output_dir: Path) -> Optional[Path]:
+def configure_logging(to_log: bool, output_dir: Path) -> None:
     """Configures Loguru handlers based on to_log parameter.
 
     If to_log is False, all handlers are removed so no logs are emitted.
@@ -50,7 +49,6 @@ def configure_logging(to_log: bool, output_dir: Path) -> Optional[Path]:
         format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}",
         encoding="utf-8",
     )
-    return log_path
 
 
 def format_candidate_summary(candidate: Mapping[str, Any]) -> str:
@@ -207,7 +205,7 @@ def generate_graph(
     statuses: Optional[tuple[str, ...]] = ("COMPLETED",),
     random_seed: Optional[int] = None,
     max_entries: int = 10,
-    toExport: bool = True,
+    toExport: bool = False,
     toLog: bool = False,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
@@ -215,9 +213,6 @@ def generate_graph(
     If n is omitted (None), all matching trials are selected and processed.
     If to_log (or toLog) is False (the default), all logging is suppressed.
     """
-    if toLog is not None:
-        to_log = toLog
-
     load_dotenv(find_dotenv())
 
     seed = random_seed if random_seed is not None else int(os.getenv("RANDOM_SEED", 42))
@@ -241,7 +236,7 @@ def generate_graph(
         output_dir = output_dir.parent
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    log_path = configure_logging(toLog, output_dir)
+    configure_logging(toLog, output_dir)
     rng = random.Random(seed)
 
     # 1. Select or sample trials
@@ -302,65 +297,54 @@ def generate_graph(
     return graph
 
 
-def str_to_bool(val: str | bool) -> bool:
-    """Parses flexible boolean strings (true/false, 1/0, yes/no) for CLI arguments."""
-    if isinstance(val, bool):
-        return val
-    if val.lower() in ("yes", "true", "t", "y", "1"):
-        return True
-    if val.lower() in ("no", "false", "f", "n", "0"):
-        return False
-    raise argparse.ArgumentTypeError(f"Boolean value expected, got {val!r}")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate AACT RxNorm NetworkX graph.")
     parser.add_argument(
         "-n",
-        "--num-trials",
         type=int,
         default=None,
+        dest="num_trials",
         help="Number of trials to sample (defaults to all matching trials if omitted)",
     )
     parser.add_argument(
-        "--study-types",
+        "--study_types",
         nargs="+",
         default=["INTERVENTIONAL"],
+        dest="study_types",
         help="Allowed study types (default: INTERVENTIONAL)",
     )
     parser.add_argument(
         "--statuses",
         nargs="+",
         default=["COMPLETED"],
+        dest="statuses",
         help="Allowed trial statuses (default: COMPLETED)",
     )
     parser.add_argument(
         "--seed",
         type=int,
         default=None,
+        dest="seed",
         help="Random seed for sampling (defaults to RANDOM_SEED in .env)",
     )
     parser.add_argument(
-        "--max-entries",
+        "--max_entries",
         type=int,
         default=10,
+        dest="max_entries",
         help="Maximum candidates per RxNav query (1-100, default: 10)",
     )
     parser.add_argument(
-        "--no-export",
-        action="store_false",
+        "--export",
+        action="store_true",
         dest="export",
-        help="Skip saving graph to pickle file",
+        help="Save the graph as a pickle file",
     )
     parser.add_argument(
-        "--toLog",
         "--log",
-        nargs="?",
-        const=True,
-        default=False,
-        type=str_to_bool,
-        dest="to_log",
-        help="Enable pipeline logging (e.g. --toLog, --toLog True/False, default: False)",
+        action="store_true",
+        dest="log",
+        help="Enable pipeline logging (default: disabled)",
     )
 
     args = parser.parse_args()
@@ -372,5 +356,5 @@ if __name__ == "__main__":
         random_seed=args.seed,
         max_entries=args.max_entries,
         toExport=args.export,
-        toLog=args.to_log,
+        toLog=args.log,
     )

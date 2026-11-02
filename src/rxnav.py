@@ -22,7 +22,7 @@ def clean_drug_string(raw_name: str) -> str:
 def getApproximateMatch(
     term: str,
     session: Optional[requests.Session] = None,
-    maxEntries: int = 10,
+    maxEntries: int = 20,
     max_entries: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Queries RxNav approximateTerm API and returns candidate metadata and all candidate results.
@@ -76,10 +76,6 @@ def getApproximateMatch(
         return None
 
 
-# Alias for empathetic naming
-getApproximate = getApproximateMatch
-
-
 def resolve_single_drug(
     raw_name: str,
     session: Optional[requests.Session] = None,
@@ -128,8 +124,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max-entries",
         type=int,
-        default=10,
-        help="Maximum candidates to request (1-100, default: 10)",
+        default=20,
+        help="Maximum candidates to request (1-100)",
     )
 
     args = parser.parse_args()
