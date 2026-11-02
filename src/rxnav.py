@@ -2,7 +2,7 @@
 
 import argparse
 import re
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 from loguru import logger
 import requests
 
@@ -22,12 +22,12 @@ def clean_drug_string(raw_name: str) -> str:
 def getApproximateMatch(
     term: str,
     session: Optional[requests.Session] = None,
-    maxEntries: int = 20,
+    maxEntries: int = 10,
     max_entries: Optional[int] = None,
-) -> Optional[dict[str, Optional[str]]]:
-    """Queries RxNav approximateTerm API and returns candidate metadata (rxcui, rxaui, score, rank, name, source).
+) -> Optional[dict[str, Any]]:
+    """Queries RxNav approximateTerm API and returns candidate metadata and all candidate results.
 
-    Uses the top candidate (highest score) and logs all alternative candidate entries.
+    Uses the top candidate (highest score) and preserves all candidate entries.
     Throws ValueError if maxEntries is not between 1 and 100.
     """
     effective_max = max_entries if max_entries is not None else maxEntries
@@ -47,18 +47,21 @@ def getApproximateMatch(
         c = candidates[0]
         name = c.get("name") or next((x.get("name") for x in candidates if x.get("name")), term)
 
-        # Log all alternative candidate entries when more than one candidate is returned
-        if len(candidates) > 1:
-            logger.info(
-                f"RxNav approximateTerm '{term}': selected top candidate RxCUI {c.get('rxcui')} "
-                f"({name}, score={c.get('score')}). Logging {len(candidates) - 1} alternative candidate(s):"
-            )
-            for idx, other in enumerate(candidates[1:], start=2):
-                other_name = other.get("name") or "<unspecified>"
-                logger.info(
-                    f"  Alternative #{idx} for '{term}': RxCUI={other.get('rxcui')}, "
-                    f"name={other_name!r}, score={other.get('score')}, rank={other.get('rank')}, source={other.get('source')}"
-                )
+        parsed_candidates: list[dict[str, Optional[str]]] = [
+            {
+                "rxcui": cand.get("rxcui"),
+                "rxaui": cand.get("rxaui"),
+                "score": cand.get("score"),
+                "rank": cand.get("rank"),
+                "name": cand.get("name") or term,
+                "source": cand.get("source"),
+            }
+            for cand in candidates
+        ]
+
+        logger.debug(
+            f"RxNav approximateTerm '{term}': {len(parsed_candidates)} candidate(s) retrieved; top RxCUI={c.get('rxcui')}"
+        )
 
         return {
             "rxcui": c.get("rxcui"),
@@ -67,6 +70,7 @@ def getApproximateMatch(
             "rank": c.get("rank"),
             "name": name,
             "source": c.get("source"),
+            "candidates": parsed_candidates,
         }
     except requests.RequestException:
         return None
@@ -79,14 +83,16 @@ getApproximate = getApproximateMatch
 def resolve_single_drug(
     raw_name: str,
     session: Optional[requests.Session] = None,
-    maxEntries: int = 20,
-) -> Optional[dict[str, Optional[str]]]:
+    maxEntries: int = 10,
+    max_entries: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
     """Resolves a raw drug name string to candidate metadata dict via RxNav."""
+    effective_max = max_entries if max_entries is not None else maxEntries
     clean_name = clean_drug_string(raw_name)
     search_terms = tuple(term for term in (clean_name, raw_name.strip()) if term)
 
     for term in search_terms:
-        match_data = getApproximateMatch(term, session=session, maxEntries=maxEntries)
+        match_data = getApproximateMatch(term, session=session, maxEntries=effective_max)
         if match_data and match_data.get("rxcui"):
             return match_data
 
@@ -96,14 +102,18 @@ def resolve_single_drug(
 def batch_resolve_rxnorm(
     drug_names: Iterable[str],
     session: Optional[requests.Session] = None,
-    maxEntries: int = 20,
-) -> dict[str, Optional[dict[str, Optional[str]]]]:
+    maxEntries: int = 10,
+    max_entries: Optional[int] = None,
+) -> dict[str, Optional[dict[str, Any]]]:
     """Resolves distinct drug strings sequentially to RxNorm entities."""
+    effective_max = max_entries if max_entries is not None else maxEntries
     unique_names = sorted({name.strip() for name in drug_names if name.strip()})
-    resolutionByDrugName: dict[str, Optional[dict[str, Optional[str]]]] = {}
+    resolutionByDrugName: dict[str, Optional[dict[str, Any]]] = {}
 
     for name in unique_names:
-        resolutionByDrugName[name] = resolve_single_drug(name, session=session, maxEntries=maxEntries)
+        resolutionByDrugName[name] = resolve_single_drug(
+            name, session=session, maxEntries=effective_max
+        )
 
     return resolutionByDrugName
 
@@ -118,8 +128,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max-entries",
         type=int,
-        default=20,
-        help="Maximum candidates to request (1-100, default: 20)",
+        default=10,
+        help="Maximum candidates to request (1-100, default: 10)",
     )
 
     args = parser.parse_args()
@@ -127,5 +137,9 @@ if __name__ == "__main__":
     result = getApproximateMatch(args.term, maxEntries=args.max_entries)
     if result:
         print(f"Term: '{args.term}' -> RxCUI: {result['rxcui']} ({result['name']}) Score: {result['score']}")
+        candidates = result.get("candidates", [])
+        print(f"Total candidates ({len(candidates)}):")
+        for idx, cand in enumerate(candidates, start=1):
+            print(f"  #{idx} RxCUI: {cand['rxcui']} ({cand['name']}) Score: {cand['score']} Rank: {cand['rank']}")
     else:
         print(f"Term: '{args.term}' -> No match found")

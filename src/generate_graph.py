@@ -6,7 +6,7 @@ from pathlib import Path
 import pickle
 import random
 import sys
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
 from loguru import logger
@@ -53,45 +53,107 @@ def configure_logging(to_log: bool, output_dir: Path) -> Optional[Path]:
     return log_path
 
 
+def format_candidate_summary(candidate: Mapping[str, Any]) -> str:
+    """Formats a single candidate entry from approximateMatch."""
+    rxcui = candidate.get("rxcui") or "NO_RXCUI"
+    name = candidate.get("name") or "<unspecified>"
+    score = candidate.get("score")
+    rank = candidate.get("rank")
+    return f"RxCUI:{rxcui} ('{name}', score={score}, rank={rank})"
+
+
+def format_drug_resolution(
+    raw_name: str,
+    itype: str,
+    match_data: Optional[Mapping[str, Any]],
+) -> list[str]:
+    """Formats drug intervention resolution and all approximateMatch candidates."""
+    type_prefix = f"[{itype}] " if itype else ""
+    if not match_data or not match_data.get("rxcui"):
+        return [f"    - {type_prefix}{raw_name} -> [NO RXCUI MATCH]"]
+
+    candidates: Sequence[Mapping[str, Any]] = match_data.get("candidates") or []
+    top_summary = format_candidate_summary(match_data)
+    lines = [f"    - {type_prefix}{raw_name} -> Selected: {top_summary}"]
+
+    if candidates:
+        lines.append(f"      approximateMatch candidate(s) ({len(candidates)}):")
+        for idx, cand in enumerate(candidates, start=1):
+            cand_summary = format_candidate_summary(cand)
+            source = cand.get("source")
+            source_suffix = f" [source={source}]" if source else ""
+            lines.append(f"        #{idx}: {cand_summary}{source_suffix}")
+
+    return lines
+
+
+def format_trial_audit_log(
+    nct: str,
+    trial_index: int,
+    total_trials: int,
+    conditions: Sequence[str],
+    drugs: Sequence[tuple[str, str]],
+    resolutionByDrugName: Mapping[str, Optional[Mapping[str, Any]]],
+) -> str:
+    """Constructs a unified, multi-line audit string for a single trial."""
+    header = f"[{trial_index}/{total_trials}] Trial {nct}:"
+
+    if conditions:
+        condition_lines = [f"  Conditions ({len(conditions)}):"] + [f"    - {cond}" for cond in conditions]
+    else:
+        condition_lines = ["  Conditions (0): [NO CONDITIONS FOUND]"]
+
+    if drugs:
+        drug_lines = [f"  Interventions ({len(drugs)}):"]
+        for raw_name, itype in drugs:
+            match_data = resolutionByDrugName.get(raw_name)
+            drug_lines.extend(format_drug_resolution(raw_name, itype, match_data))
+    else:
+        drug_lines = ["  Interventions (0): [NO CANDIDATE DRUG INTERVENTIONS]"]
+
+    return "\n".join([header] + condition_lines + drug_lines)
+
+
 def resolve_and_log_trials(
     selected_ncts: Sequence[str],
     trial_drugs: Sequence[tuple[str, str, str]],
+    trial_conditions: Sequence[tuple[str, str]],
     session: requests.Session,
-    max_entries: int = 100,
-) -> dict[str, Optional[dict[str, Optional[str]]]]:
-    """Resolves interventions to RxCUIs per trial, caching results and logging each trial upon completion."""
+    max_entries: int = 10,
+) -> dict[str, Optional[dict[str, Any]]]:
+    """Resolves interventions to RxCUIs per trial, logging each trial's full audit (conditions + interventions + approximateMatch results)."""
     drugsByNct: dict[str, list[tuple[str, str]]] = {}
     for nct, raw_name, itype in trial_drugs:
         drugsByNct.setdefault(nct, []).append((raw_name, itype))
 
-    resolutionByDrugName: dict[str, Optional[dict[str, Optional[str]]]] = {}
+    conditionsByNct: dict[str, list[str]] = {}
+    for nct, cond_name in trial_conditions:
+        cond_list = conditionsByNct.setdefault(nct, [])
+        if cond_name not in cond_list:
+            cond_list.append(cond_name)
+
+    resolutionByDrugName: dict[str, Optional[dict[str, Any]]] = {}
     total_trials = len(selected_ncts)
 
     for idx, nct in enumerate(selected_ncts, start=1):
         nct_drugs = drugsByNct.get(nct, [])
-        resolved_summaries: list[str] = []
+        nct_conditions = conditionsByNct.get(nct, [])
 
-        for raw_name, itype in nct_drugs:
+        for raw_name, _ in nct_drugs:
             if raw_name not in resolutionByDrugName:
                 resolutionByDrugName[raw_name] = resolve_single_drug(
                     raw_name, session=session, maxEntries=max_entries
                 )
 
-            match_data = resolutionByDrugName.get(raw_name)
-            type_prefix = f"[{itype}] " if itype else ""
-            if match_data and match_data.get("rxcui"):
-                rxcui = match_data["rxcui"]
-                cname = match_data.get("name") or raw_name
-                score = match_data.get("score")
-                resolved_summaries.append(f"{type_prefix}{raw_name} -> RxCUI:{rxcui} ({cname}, score={score})")
-            else:
-                resolved_summaries.append(f"{type_prefix}{raw_name} -> [NO RXCUI]")
-
-        if resolved_summaries:
-            details = "; ".join(resolved_summaries)
-            logger.info(f"[{idx}/{total_trials}] Trial {nct} processed: {len(nct_drugs)} drug(s) -> {details}")
-        else:
-            logger.info(f"[{idx}/{total_trials}] Trial {nct} processed: 0 candidate drug interventions")
+        audit_message = format_trial_audit_log(
+            nct=nct,
+            trial_index=idx,
+            total_trials=total_trials,
+            conditions=nct_conditions,
+            drugs=nct_drugs,
+            resolutionByDrugName=resolutionByDrugName,
+        )
+        logger.info(audit_message)
 
     return resolutionByDrugName
 
@@ -100,7 +162,7 @@ def assemble_graph(
     ncts: Iterable[str],
     trial_drugs: Sequence[tuple[str, str, str]],
     trial_conditions: Sequence[tuple[str, str]],
-    resolved_rxnorm: Mapping[str, Optional[dict[str, Optional[str]]]],
+    resolved_rxnorm: Mapping[str, Optional[dict[str, Any]]],
 ) -> nx.Graph:
     """Assembles a tripartite NetworkX graph connecting trials, drugs, and conditions."""
     graph = nx.Graph()
@@ -144,8 +206,9 @@ def generate_graph(
     study_types: tuple[str, ...] = ("INTERVENTIONAL",),
     statuses: Optional[tuple[str, ...]] = ("COMPLETED",),
     random_seed: Optional[int] = None,
+    max_entries: int = 10,
     toExport: bool = True,
-    toLog: bool=False,
+    toLog: bool = False,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
@@ -158,8 +221,22 @@ def generate_graph(
     load_dotenv(find_dotenv())
 
     seed = random_seed if random_seed is not None else int(os.getenv("RANDOM_SEED", 42))
-    data_dir = Path(os.getenv("AACT_DATA_DIR"))
-    output_dir = Path(os.getenv("GRAPH_OUTPUT_PATH"))
+    data_dir_env = os.getenv("AACT_DATA_DIR", "").strip()
+    if data_dir_env and Path(data_dir_env).expanduser().resolve().is_dir():
+        data_dir = Path(data_dir_env).expanduser().resolve()
+    else:
+        repo_root = Path(__file__).resolve().parent.parent
+        candidate_dirs = [d for d in (repo_root / "data" / "raw").iterdir() if d.is_dir() and (d / "studies.txt").is_file()] if (repo_root / "data" / "raw").is_dir() else []
+        if candidate_dirs:
+            data_dir = candidate_dirs[0]
+        else:
+            data_dir = repo_root / "data" / "raw" / "20261024_export_ctgov"
+
+    output_dir_env = os.getenv("GRAPH_OUTPUT_PATH", "").strip()
+    if output_dir_env:
+        output_dir = Path(output_dir_env).expanduser().resolve()
+    else:
+        output_dir = (Path(__file__).resolve().parent.parent / "data" / "processed").resolve()
     if output_dir.suffix:
         output_dir = output_dir.parent
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -182,25 +259,29 @@ def generate_graph(
     else:
         logger.info(f"Selected {len(selected_ncts)} sampled trials.")
 
-    # 2. Extract interventions & resolve via RxNorm (trial-by-trial live logging with maxEntries=100)
-    logger.info("Extracting interventions and resolving RxCUIs via RxNav API (maxEntries=100)...")
+    # 2. Extract interventions and conditions
+    logger.info("Extracting candidate drug interventions...")
     interventions_file = data_dir / "interventions.txt"
     trial_all_ints = get_trial_interventions(selected_ncts, interventions_file)
-
     trial_drugs = [item for item in trial_all_ints if not item[2] or item[2] in CANDIDATE_DRUG_TYPES]
 
-    with requests.Session() as session:
-        resolved_rxnorm = resolve_and_log_trials(
-            selected_ncts, trial_drugs, session=session, max_entries=100
-        )
-
-    # 3. Extract conditions (MeSH with fallback)
     logger.info("Extracting conditions (MeSH browse with raw condition fallback)...")
     browse_file = data_dir / "browse_conditions.txt"
     raw_cond_file = data_dir / "conditions.txt"
     trial_conditions, mesh_conditions, raw_conditions = get_trial_conditions(
         set(selected_ncts), browse_file, raw_cond_file
     )
+
+    # 3. Resolve interventions via RxNorm and log trial details (max_entries=10)
+    logger.info(f"Resolving RxCUIs via RxNav API and logging trial audits (max_entries={max_entries})...")
+    with requests.Session() as session:
+        resolved_rxnorm = resolve_and_log_trials(
+            selected_ncts=selected_ncts,
+            trial_drugs=trial_drugs,
+            trial_conditions=trial_conditions,
+            session=session,
+            max_entries=max_entries,
+        )
 
     # 4. Assemble graph
     logger.info("Assembling NetworkX graph...")
@@ -219,6 +300,17 @@ def generate_graph(
         logger.info(f"Saved graph pickle to: {pickle_path}")
 
     return graph
+
+
+def str_to_bool(val: str | bool) -> bool:
+    """Parses flexible boolean strings (true/false, 1/0, yes/no) for CLI arguments."""
+    if isinstance(val, bool):
+        return val
+    if val.lower() in ("yes", "true", "t", "y", "1"):
+        return True
+    if val.lower() in ("no", "false", "f", "n", "0"):
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got {val!r}")
 
 
 if __name__ == "__main__":
@@ -249,6 +341,12 @@ if __name__ == "__main__":
         help="Random seed for sampling (defaults to RANDOM_SEED in .env)",
     )
     parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=10,
+        help="Maximum candidates per RxNav query (1-100, default: 10)",
+    )
+    parser.add_argument(
         "--no-export",
         action="store_false",
         dest="export",
@@ -257,10 +355,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--toLog",
         "--log",
-        action="store_true",
-        dest="to_log",
+        nargs="?",
+        const=True,
         default=False,
-        help="Enable pipeline logging and per-trial output to console and file (default: False)",
+        type=str_to_bool,
+        dest="to_log",
+        help="Enable pipeline logging (e.g. --toLog, --toLog True/False, default: False)",
     )
 
     args = parser.parse_args()
@@ -270,6 +370,7 @@ if __name__ == "__main__":
         study_types=tuple(args.study_types),
         statuses=tuple(args.statuses) if args.statuses else None,
         random_seed=args.seed,
+        max_entries=args.max_entries,
         toExport=args.export,
         toLog=args.to_log,
     )
