@@ -1,14 +1,24 @@
-"""Clinical trial payload extraction and batch hydration for AACT data."""
+"""Clinical trial data extraction, condition/intervention parsing, and payload hydration."""
 
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence, Set
 import pandas as pd
-from extract import read_aact_df
+from read_aact import read_aact_df
 
 
 # ---------------------------------------------------------------------------
-# 1. Normalization & Base Record Initialization
+# 1. Normalization & Utility Helpers
 # ---------------------------------------------------------------------------
+
+def clean_str(val: Any) -> Optional[str]:
+    """Returns stripped string or None if null, empty, or a sentinel string."""
+    if val is None or pd.isna(val):
+        return None
+    s = str(val).strip()
+    if s in ("", "None", "nan", "<NA>", "null"):
+        return None
+    return s
+
 
 def normalize_nct_ids(nct_ids: str | Iterable[str]) -> list[str]:
     """Normalizes a single NCT string or iterable of NCTs into a deduplicated, sorted list."""
@@ -18,6 +28,101 @@ def normalize_nct_ids(nct_ids: str | Iterable[str]) -> list[str]:
         target = [n.strip() for n in nct_ids if isinstance(n, str) and n.strip()]
     return sorted(set(target))
 
+
+# ---------------------------------------------------------------------------
+# 2. Graph Pipeline Extractors (Conditions & Interventions)
+# ---------------------------------------------------------------------------
+
+def get_trial_interventions(
+    ncts: Sequence[str],
+    interventions_file: Path,
+) -> list[tuple[str, str, str]]:
+    """Extracts (nct_id, raw_name, intervention_type) for specified NCTs from interventions.txt."""
+    df = read_aact_df(
+        interventions_file,
+        ncts=ncts,
+        usecols=["nct_id", "name", "intervention_type"],
+    )
+
+    results: list[tuple[str, str, str]] = []
+    for row in df.itertuples(index=False):
+        name = clean_str(row.name)
+        if not name:
+            continue
+        itype = clean_str(row.intervention_type) or ""
+        results.append((str(row.nct_id), name, itype.upper()))
+    return results
+
+
+def extract_mesh_conditions(
+    ncts: Iterable[str],
+    browse_file: Path,
+    mesh_type: str = "mesh-list",
+) -> list[tuple[str, str]]:
+    """Extracts standardized MeSH conditions from browse_conditions.txt."""
+    if not browse_file.is_file():
+        return []
+    df = read_aact_df(browse_file, ncts=ncts, usecols=["nct_id", "mesh_term", "mesh_type"])
+    matched = df[df["mesh_type"] == mesh_type]
+    results: list[tuple[str, str]] = []
+    for row in matched.itertuples(index=False):
+        term = clean_str(row.mesh_term)
+        if term:
+            results.append((str(row.nct_id), term))
+    return results
+
+
+def extract_raw_conditions(
+    ncts: Iterable[str],
+    raw_file: Optional[Path],
+) -> list[tuple[str, str]]:
+    """Extracts verbatim raw conditions from conditions.txt."""
+    if not raw_file or not raw_file.is_file():
+        return []
+    df = read_aact_df(raw_file, ncts=ncts, usecols=["nct_id", "name"])
+    results: list[tuple[str, str]] = []
+    for row in df.itertuples(index=False):
+        term = clean_str(row.name)
+        if term:
+            results.append((str(row.nct_id), term))
+    return results
+
+
+def merge_active_conditions(
+    mesh_conditions: list[tuple[str, str]],
+    raw_conditions: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Merges MeSH conditions with raw condition fallback for trials lacking MeSH."""
+    found_mesh_ncts = {nct for nct, _ in mesh_conditions}
+    active_conditions = list(mesh_conditions)
+    for nct, term in raw_conditions:
+        if nct not in found_mesh_ncts:
+            active_conditions.append((nct, term))
+    return active_conditions
+
+
+def get_trial_conditions(
+    ncts: Iterable[str],
+    browse_conditions_file: Path,
+    raw_conditions_file: Optional[Path] = None,
+    mesh_type: str = "mesh-list",
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Extracts conditions for trials, returning (active_conditions, mesh_conditions, raw_conditions).
+
+    - mesh_conditions: Standardized MeSH terms from browse_conditions.txt.
+    - raw_conditions: Verbatim conditions from conditions.txt.
+    - active_conditions: MeSH terms if available; otherwise falls back to raw conditions.
+    """
+    target_ncts = set(ncts)
+    mesh_conditions = extract_mesh_conditions(target_ncts, browse_conditions_file, mesh_type=mesh_type)
+    raw_conditions = extract_raw_conditions(target_ncts, raw_conditions_file)
+    active_conditions = merge_active_conditions(mesh_conditions, raw_conditions)
+    return active_conditions, mesh_conditions, raw_conditions
+
+
+# ---------------------------------------------------------------------------
+# 3. Payload Hydration Builders
+# ---------------------------------------------------------------------------
 
 def init_base_records(
     dir_path: Path,
@@ -42,20 +147,21 @@ def init_base_records(
     trialsByNct: dict[str, dict[str, Any]] = {}
     for row in df_studies.itertuples(index=False):
         nct = str(row.nct_id)
+        phase_str = clean_str(row.phase)
         trialsByNct[nct] = {
             "nctId": nct,
-            "briefTitle": str(row.brief_title) if pd.notna(row.brief_title) else None,
-            "officialTitle": str(row.official_title) if pd.notna(row.official_title) else None,
+            "briefTitle": clean_str(row.brief_title),
+            "officialTitle": clean_str(row.official_title),
             "status": {
-                "overallStatus": str(row.overall_status) if pd.notna(row.overall_status) else None,
-                "startDate": str(row.start_date) if pd.notna(row.start_date) else None,
-                "lastUpdatedPostDate": str(row.last_update_posted_date) if pd.notna(row.last_update_posted_date) else None,
+                "overallStatus": clean_str(row.overall_status),
+                "startDate": clean_str(row.start_date),
+                "lastUpdatedPostDate": clean_str(row.last_update_posted_date),
             },
             "description": {"briefSummary": None, "detailedDescription": None},
             "conditions": [],
             "design": {
-                "studyType": str(row.study_type) if pd.notna(row.study_type) else None,
-                "phases": [str(row.phase)] if pd.notna(row.phase) else [],
+                "studyType": clean_str(row.study_type),
+                "phases": [phase_str] if phase_str else [],
                 "allocation": None,
                 "interventionModel": None,
                 "interventionModelDescription": None,
@@ -64,8 +170,8 @@ def init_base_records(
                 "timePerspective": None,
                 "maskingInfo": {},
                 "enrollmentInfo": {
-                    "count": str(row.enrollment) if pd.notna(row.enrollment) else None,
-                    "type": str(row.enrollment_type) if pd.notna(row.enrollment_type) else None,
+                    "count": clean_str(row.enrollment),
+                    "type": clean_str(row.enrollment_type),
                 },
             },
             "eligibility": {
@@ -80,34 +186,32 @@ def init_base_records(
             },
             "interventions": [],
             "armGroups": [],
-            "_has_results": pd.notna(row.results_first_posted_date),
+            "_has_results": clean_str(row.results_first_posted_date) is not None,
         }
     return trialsByNct
 
-
-# ---------------------------------------------------------------------------
-# 2. Module Hydration Helpers
-# ---------------------------------------------------------------------------
 
 def get_descriptions(
     dir_path: Path,
     ncts: Sequence[str],
     trialsByNct: dict[str, dict[str, Any]],
 ) -> None:
-    """gets brief and detailed summaries into trialsByNct."""
+    """Gets brief and detailed summaries into trialsByNct."""
     brief_file = dir_path / "brief_summaries.txt"
     if brief_file.is_file():
         df_brief = read_aact_df(brief_file, ncts=ncts, usecols=["nct_id", "description"])
         for row in df_brief.itertuples(index=False):
-            if row.nct_id in trialsByNct and pd.notna(row.description):
-                trialsByNct[row.nct_id]["description"]["briefSummary"] = str(row.description)
+            desc = clean_str(row.description)
+            if row.nct_id in trialsByNct and desc is not None:
+                trialsByNct[row.nct_id]["description"]["briefSummary"] = desc
 
     detailed_file = dir_path / "detailed_descriptions.txt"
     if detailed_file.is_file():
         df_detail = read_aact_df(detailed_file, ncts=ncts, usecols=["nct_id", "description"])
         for row in df_detail.itertuples(index=False):
-            if row.nct_id in trialsByNct and pd.notna(row.description):
-                trialsByNct[row.nct_id]["description"]["detailedDescription"] = str(row.description)
+            desc = clean_str(row.description)
+            if row.nct_id in trialsByNct and desc is not None:
+                trialsByNct[row.nct_id]["description"]["detailedDescription"] = desc
 
 
 def parse_masking_info(row: Any) -> dict[str, str]:
@@ -120,11 +224,12 @@ def parse_masking_info(row: Any) -> dict[str, str]:
         "investigator_masked",
         "outcomes_assessor_masked",
     )
-    return {
-        k: str(getattr(row, k))
-        for k in masking_keys
-        if pd.notna(getattr(row, k, None))
-    }
+    masking: dict[str, str] = {}
+    for k in masking_keys:
+        val = clean_str(getattr(row, k, None))
+        if val is not None:
+            masking[k] = val
+    return masking
 
 
 def get_designs(
@@ -132,7 +237,7 @@ def get_designs(
     ncts: Sequence[str],
     trialsByNct: dict[str, dict[str, Any]],
 ) -> None:
-    """gets study design details from designs.txt into trialsByNct."""
+    """Gets study design details from designs.txt into trialsByNct."""
     design_file = dir_path / "designs.txt"
     if not design_file.is_file():
         return
@@ -156,12 +261,18 @@ def get_designs(
     for row in df_designs.itertuples(index=False):
         if row.nct_id in trialsByNct:
             rec_design = trialsByNct[row.nct_id]["design"]
-            if pd.notna(row.allocation): rec_design["allocation"] = str(row.allocation)
-            if pd.notna(row.intervention_model): rec_design["interventionModel"] = str(row.intervention_model)
-            if pd.notna(row.intervention_model_description): rec_design["interventionModelDescription"] = str(row.intervention_model_description)
-            if pd.notna(row.primary_purpose): rec_design["primaryPurpose"] = str(row.primary_purpose)
-            if pd.notna(row.observational_model): rec_design["observationalModel"] = str(row.observational_model)
-            if pd.notna(row.time_perspective): rec_design["timePerspective"] = str(row.time_perspective)
+            alloc = clean_str(row.allocation)
+            if alloc: rec_design["allocation"] = alloc
+            model = clean_str(row.intervention_model)
+            if model: rec_design["interventionModel"] = model
+            model_desc = clean_str(row.intervention_model_description)
+            if model_desc: rec_design["interventionModelDescription"] = model_desc
+            purpose = clean_str(row.primary_purpose)
+            if purpose: rec_design["primaryPurpose"] = purpose
+            obs = clean_str(row.observational_model)
+            if obs: rec_design["observationalModel"] = obs
+            tp = clean_str(row.time_perspective)
+            if tp: rec_design["timePerspective"] = tp
 
             masking_info = parse_masking_info(row)
             if masking_info:
@@ -175,7 +286,7 @@ def parse_standard_ages(row: Any) -> list[str]:
         ("ADULT", getattr(row, "adult", None)),
         ("OLDER_ADULT", getattr(row, "older_adult", None)),
     )
-    return [label for label, flag in age_flags if flag in ("t", "true", "True", "1")]
+    return [label for label, flag in age_flags if str(flag).lower() in ("t", "true", "1")]
 
 
 def get_eligibilities(
@@ -208,15 +319,27 @@ def get_eligibilities(
     for row in df_elig.itertuples(index=False):
         if row.nct_id in trialsByNct:
             rec_elig = trialsByNct[row.nct_id]["eligibility"]
-            if pd.notna(row.gender): rec_elig["sex"] = str(row.gender)
-            if pd.notna(row.minimum_age): rec_elig["minimumAge"] = str(row.minimum_age)
-            if pd.notna(row.maximum_age): rec_elig["maximumAge"] = str(row.maximum_age)
-            if pd.notna(row.healthy_volunteers): rec_elig["healthyVolunteers"] = str(row.healthy_volunteers)
-            if include_criteria and pd.notna(row.criteria): rec_elig["eligibilityCriteria"] = str(row.criteria)
-            if pd.notna(row.population): rec_elig["studyPopulation"] = str(row.population)
-            if pd.notna(row.sampling_method): rec_elig["samplingMethod"] = str(row.sampling_method)
-            if hasattr(row, "gender_based") and pd.notna(row.gender_based): rec_elig["genderBased"] = str(row.gender_based)
-            if hasattr(row, "gender_description") and pd.notna(row.gender_description): rec_elig["genderDescription"] = str(row.gender_description)
+            gender = clean_str(row.gender)
+            if gender: rec_elig["sex"] = gender
+            min_age = clean_str(row.minimum_age)
+            if min_age: rec_elig["minimumAge"] = min_age
+            max_age = clean_str(row.maximum_age)
+            if max_age: rec_elig["maximumAge"] = max_age
+            healthy = clean_str(row.healthy_volunteers)
+            if healthy: rec_elig["healthyVolunteers"] = healthy
+            if include_criteria:
+                crit = clean_str(row.criteria)
+                if crit: rec_elig["eligibilityCriteria"] = crit
+            pop = clean_str(row.population)
+            if pop: rec_elig["studyPopulation"] = pop
+            samp = clean_str(row.sampling_method)
+            if samp: rec_elig["samplingMethod"] = samp
+            if hasattr(row, "gender_based"):
+                gb = clean_str(row.gender_based)
+                if gb: rec_elig["genderBased"] = gb
+            if hasattr(row, "gender_description"):
+                gd = clean_str(row.gender_description)
+                if gd: rec_elig["genderDescription"] = gd
             rec_elig["stdAges"] = parse_standard_ages(row)
 
 
@@ -225,15 +348,11 @@ def get_conditions(
     ncts: Sequence[str],
     trialsByNct: dict[str, dict[str, Any]],
 ) -> None:
-    """Get conditions list from conditions.txt into trialsByNct."""
+    """Populates conditions list in trialsByNct using conditions.txt."""
     cond_file = dir_path / "conditions.txt"
-    if not cond_file.is_file():
-        return
-
-    df_conds = read_aact_df(cond_file, ncts=ncts, usecols=["nct_id", "name"])
-    for row in df_conds.dropna(subset=["name"]).itertuples(index=False):
-        if row.nct_id in trialsByNct:
-            trialsByNct[row.nct_id]["conditions"].append(str(row.name).strip())
+    for nct, term in extract_raw_conditions(ncts, cond_file):
+        if nct in trialsByNct:
+            trialsByNct[nct]["conditions"].append(term)
 
 
 def get_interventions(
@@ -246,10 +365,12 @@ def get_interventions(
     ion_file = dir_path / "intervention_other_names.txt"
     if ion_file.is_file():
         df_ion = read_aact_df(ion_file, ncts=ncts, usecols=["nct_id", "intervention_id", "name"])
-        for row in df_ion.dropna(subset=["name"]).itertuples(index=False):
-            if pd.notna(row.intervention_id):
-                key = (str(row.nct_id), str(row.intervention_id))
-                otherNamesByKey.setdefault(key, []).append(str(row.name).strip())
+        for row in df_ion.itertuples(index=False):
+            name = clean_str(row.name)
+            iid = clean_str(row.intervention_id)
+            if name and iid:
+                key = (str(row.nct_id), iid)
+                otherNamesByKey.setdefault(key, []).append(name)
 
     intNameByKey: dict[tuple[str, str], str] = {}
     ints_file = dir_path / "interventions.txt"
@@ -259,18 +380,20 @@ def get_interventions(
             ncts=ncts,
             usecols=["id", "nct_id", "intervention_type", "name", "description"],
         )
-        for row in df_ints.dropna(subset=["name"]).itertuples(index=False):
+        for row in df_ints.itertuples(index=False):
             nct = str(row.nct_id)
-            iid = str(row.id) if pd.notna(row.id) else ""
-            name = str(row.name).strip()
+            iid = clean_str(row.id) or ""
+            name = clean_str(row.name)
+            if not name:
+                continue
             if iid:
                 intNameByKey[(nct, iid)] = name
             if nct in trialsByNct:
                 other_names = otherNamesByKey.get((nct, iid), [])
                 trialsByNct[nct]["interventions"].append({
-                    "type": str(row.intervention_type).strip() if pd.notna(row.intervention_type) else None,
+                    "type": clean_str(row.intervention_type),
                     "name": name,
-                    "description": str(row.description).strip() if pd.notna(row.description) else None,
+                    "description": clean_str(row.description),
                     "otherNames": other_names,
                 })
     return intNameByKey
@@ -293,10 +416,10 @@ def get_arm_groups(
         )
         for row in df_dgi.itertuples(index=False):
             nct = str(row.nct_id)
-            gid = str(row.design_group_id) if pd.notna(row.design_group_id) else ""
-            iid = str(row.intervention_id) if pd.notna(row.intervention_id) else ""
+            gid = clean_str(row.design_group_id) or ""
+            iid = clean_str(row.intervention_id) or ""
             iname = intNameByKey.get((nct, iid))
-            if iname:
+            if iname and gid:
                 armIntsByKey.setdefault((nct, gid), []).append(iname)
 
     dg_file = dir_path / "design_groups.txt"
@@ -308,18 +431,18 @@ def get_arm_groups(
         )
         for row in df_dg.itertuples(index=False):
             nct = str(row.nct_id)
-            gid = str(row.id) if pd.notna(row.id) else ""
+            gid = clean_str(row.id) or ""
             if nct in trialsByNct:
                 trialsByNct[nct]["armGroups"].append({
-                    "label": str(row.title).strip() if pd.notna(row.title) else None,
-                    "type": str(row.group_type).strip() if pd.notna(row.group_type) else None,
-                    "description": str(row.description).strip() if pd.notna(row.description) else None,
+                    "label": clean_str(row.title),
+                    "type": clean_str(row.group_type),
+                    "description": clean_str(row.description),
                     "interventionNames": armIntsByKey.get((nct, gid), []),
                 })
 
 
 # ---------------------------------------------------------------------------
-# 3. Main Orchestrator
+# 4. Main Orchestrator
 # ---------------------------------------------------------------------------
 
 def extract_clinical_info(

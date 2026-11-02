@@ -11,9 +11,9 @@ from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
 from loguru import logger
 import networkx as nx
-import requests
-from extract import get_trial_conditions, get_trial_interventions, sample_trials
-from rxnav import resolve_single_drug
+from read_aact import sample_trials
+from clinical_trial import get_trial_conditions, get_trial_interventions
+from rxnav import batch_resolve_rxnorm, resolve_single_drug
 
 # TODO: Figure out what to do with COMBINATION_PRODUCT
 CANDIDATE_DRUG_TYPES = frozenset(
@@ -31,18 +31,13 @@ def configure_logging(to_log: bool, output_dir: Path) -> None:
     """Configures Loguru handlers based on to_log parameter.
 
     If to_log is False, all handlers are removed so no logs are emitted.
-    If to_log is True, logs are written to both stderr and a timestamped file.
+    If to_log is True, logs are written exclusively to a timestamped file without printing to console.
     """
     logger.remove()
     if not to_log:
         return None
 
     log_path = output_dir / f"{datetime.now().strftime('%Y%m%d%H%M%S')}.log"
-    logger.add(
-        sys.stderr,
-        level="INFO",
-        format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | {message}",
-    )
     logger.add(
         log_path,
         level="DEBUG",
@@ -116,7 +111,6 @@ def resolve_and_log_trials(
     selected_ncts: Sequence[str],
     trial_drugs: Sequence[tuple[str, str, str]],
     trial_conditions: Sequence[tuple[str, str]],
-    session: requests.Session,
     max_entries: int = 10,
 ) -> dict[str, Optional[dict[str, Any]]]:
     """Resolves interventions to RxCUIs per trial, logging each trial's full audit (conditions + interventions + approximateMatch results)."""
@@ -130,18 +124,16 @@ def resolve_and_log_trials(
         if cond_name not in cond_list:
             cond_list.append(cond_name)
 
-    resolutionByDrugName: dict[str, Optional[dict[str, Any]]] = {}
-    total_trials = len(selected_ncts)
+    all_drug_names = [raw_name for _, raw_name, _ in trial_drugs]
+    resolutionByDrugName = batch_resolve_rxnorm(
+        all_drug_names,
+        max_entries=max_entries,
+    )
 
+    total_trials = len(selected_ncts)
     for idx, nct in enumerate(selected_ncts, start=1):
         nct_drugs = drugsByNct.get(nct, [])
         nct_conditions = conditionsByNct.get(nct, [])
-
-        for raw_name, _ in nct_drugs:
-            if raw_name not in resolutionByDrugName:
-                resolutionByDrugName[raw_name] = resolve_single_drug(
-                    raw_name, session=session, maxEntries=max_entries
-                )
 
         audit_message = format_trial_audit_log(
             nct=nct,
@@ -207,11 +199,13 @@ def generate_graph(
     max_entries: int = 10,
     toExport: bool = False,
     toLog: bool = False,
+    hasResults: bool = False,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
     If n is omitted (None), all matching trials are selected and processed.
     If to_log (or toLog) is False (the default), all logging is suppressed.
+    If hasResults is True, restricts trials to those with posted summary results.
     """
     load_dotenv(find_dotenv())
 
@@ -241,13 +235,20 @@ def generate_graph(
 
     # 1. Select or sample trials
     logger.info(
-        f"Sampling n={n} trials (seed={seed})..."
+        f"Sampling n={n} trials (seed={seed}, hasResults={hasResults})..."
         if n is not None
-        else "Scanning and selecting all matching trials..."
+        else f"Scanning and selecting all matching trials (hasResults={hasResults})..."
     )
 
     studies_file = data_dir / "studies.txt"
-    selected_ncts = sample_trials(n, study_types, statuses, studies_file, rng)
+    selected_ncts = sample_trials(
+        n=n,
+        study_types=study_types,
+        statuses=statuses,
+        studies_file=studies_file,
+        rng=rng,
+        has_results=hasResults,
+    )
 
     if n is None:
         logger.info(f"Selected all {len(selected_ncts)} eligible trials.")
@@ -269,14 +270,12 @@ def generate_graph(
 
     # 3. Resolve interventions via RxNorm and log trial details (max_entries=10)
     logger.info(f"Resolving RxCUIs via RxNav API and logging trial audits (max_entries={max_entries})...")
-    with requests.Session() as session:
-        resolved_rxnorm = resolve_and_log_trials(
-            selected_ncts=selected_ncts,
-            trial_drugs=trial_drugs,
-            trial_conditions=trial_conditions,
-            session=session,
-            max_entries=max_entries,
-        )
+    resolved_rxnorm = resolve_and_log_trials(
+        selected_ncts=selected_ncts,
+        trial_drugs=trial_drugs,
+        trial_conditions=trial_conditions,
+        max_entries=max_entries,
+    )
 
     # 4. Assemble graph
     logger.info("Assembling NetworkX graph...")
@@ -346,6 +345,12 @@ if __name__ == "__main__":
         dest="log",
         help="Enable pipeline logging (default: disabled)",
     )
+    parser.add_argument(
+        "--has_results",
+        action="store_true",
+        dest="has_results",
+        help="Restrict to trials that have posted summary results",
+    )
 
     args = parser.parse_args()
 
@@ -357,4 +362,5 @@ if __name__ == "__main__":
         max_entries=args.max_entries,
         toExport=args.export,
         toLog=args.log,
+        hasResults=args.has_results,
     )

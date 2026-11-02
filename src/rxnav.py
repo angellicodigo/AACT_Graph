@@ -1,10 +1,22 @@
 """RxNav REST API client for resolving drug strings to RxCUIs and candidate metadata."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 from typing import Any, Iterable, Optional
 from loguru import logger
 import requests
+from requests.adapters import HTTPAdapter
+
+session = requests.Session()
+session.trust_env = False 
+max_connections = 10
+adapter = HTTPAdapter(
+    pool_connections=max_connections,
+    pool_maxsize=max_connections
+)
+session.mount("https://", adapter)
+session.mount("http://", adapter)
 
 
 def clean_drug_string(raw_name: str) -> str:
@@ -21,7 +33,6 @@ def clean_drug_string(raw_name: str) -> str:
 
 def getApproximateMatch(
     term: str,
-    session: Optional[requests.Session] = None,
     maxEntries: int = 20,
     max_entries: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
@@ -34,10 +45,9 @@ def getApproximateMatch(
     if effective_max < 1 or effective_max > 100:
         raise ValueError(f"maxEntries must be between 1 and 100, got {effective_max}")
 
-    client = session if session is not None else requests
     url = "https://rxnav.nlm.nih.gov/REST/approximateTerm.json"
     try:
-        response = client.get(url, params={"term": term, "maxEntries": effective_max}, timeout=5)
+        response = session.get(url, params={"term": term, "maxEntries": effective_max}, timeout=5)
         if response.status_code != 200:
             return None
         candidates = response.json().get("approximateGroup", {}).get("candidate", [])
@@ -78,7 +88,6 @@ def getApproximateMatch(
 
 def resolve_single_drug(
     raw_name: str,
-    session: Optional[requests.Session] = None,
     maxEntries: int = 10,
     max_entries: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
@@ -88,7 +97,7 @@ def resolve_single_drug(
     search_terms = tuple(term for term in (clean_name, raw_name.strip()) if term)
 
     for term in search_terms:
-        match_data = getApproximateMatch(term, session=session, maxEntries=effective_max)
+        match_data = getApproximateMatch(term, maxEntries=effective_max)
         if match_data and match_data.get("rxcui"):
             return match_data
 
@@ -97,19 +106,27 @@ def resolve_single_drug(
 
 def batch_resolve_rxnorm(
     drug_names: Iterable[str],
-    session: Optional[requests.Session] = None,
     maxEntries: int = 10,
     max_entries: Optional[int] = None,
+    num_workers: int = 10,
 ) -> dict[str, Optional[dict[str, Any]]]:
-    """Resolves distinct drug strings sequentially to RxNorm entities."""
+    """Resolves distinct drug strings concurrently to RxNorm entities using ThreadPoolExecutor."""
     effective_max = max_entries if max_entries is not None else maxEntries
     unique_names = sorted({name.strip() for name in drug_names if name.strip()})
-    resolutionByDrugName: dict[str, Optional[dict[str, Any]]] = {}
+    if not unique_names:
+        return {}
 
-    for name in unique_names:
-        resolutionByDrugName[name] = resolve_single_drug(
-            name, session=session, maxEntries=effective_max
-        )
+    resolutionByDrugName: dict[str, Optional[dict[str, Any]]] = {}
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        futureByDrugName = {
+            executor.submit(
+                resolve_single_drug, name, maxEntries=effective_max
+            ): name
+            for name in unique_names
+        }
+        for future in as_completed(futureByDrugName):
+            name = futureByDrugName[future]
+            resolutionByDrugName[name] = future.result()
 
     return resolutionByDrugName
 
