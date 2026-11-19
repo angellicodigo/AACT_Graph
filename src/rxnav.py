@@ -1,7 +1,7 @@
 """RxNav REST API client for resolving drug strings to RxCUIs and candidate metadata."""
 
 import argparse
-from typing import Any, Iterable, Optional, overload
+from typing import Any, Iterable, Mapping, Optional, Sequence, Set, overload
 from loguru import logger
 import requests
 from requests.adapters import HTTPAdapter
@@ -105,6 +105,67 @@ def getApproximateMatch(
         if term not in matchByTerm:
             matchByTerm[term] = _fetch_approximate_match(term, effective_max)
     return matchByTerm
+
+
+def extract_matching_classes(
+    rawClassInfoList: Sequence[Mapping[str, Any]],
+    allowedTypesUpper: Set[str],
+) -> list[dict[str, str]]:
+    """Filters and formats raw RxClass items matching the allowed class types."""
+    classes: list[dict[str, str]] = []
+    seenClassKeys: set[tuple[str, str, str]] = set()
+
+    for item in rawClassInfoList:
+        concept = item.get("rxclassMinConceptItem", {})
+        classType = str(concept.get("classType", "")).strip().upper()
+        if classType not in allowedTypesUpper:
+            continue
+
+        classId = str(concept.get("classId", "")).strip()
+        className = str(concept.get("className", "")).strip()
+        rela = str(item.get("rela", "")).strip()
+
+        key = (classType, classId, rela)
+        if key in seenClassKeys:
+            continue
+        seenClassKeys.add(key)
+
+        classes.append({
+            "classType": classType,
+            "classId": classId,
+            "className": className,
+            "rela": rela,
+        })
+
+    return classes
+
+
+def getRxClassesByRxcui(
+    rxcui: str,
+    relaSource: str = "MEDRT",
+    allowedClassTypes: Sequence[str] = ("DISEASE", "MOA", "PE"),
+) -> list[dict[str, str]]:
+    """Fetches drug classes for a given RxCUI from the RxClass API filtered by classType."""
+    clean_rxcui = str(rxcui).strip()
+    if not clean_rxcui:
+        return []
+
+    url = "https://rxnav.nlm.nih.gov/REST/rxclass/class/byRxcui.json"
+    allowedTypesUpper = {ct.strip().upper() for ct in allowedClassTypes}
+
+    try:
+        response = session.get(
+            url,
+            params={"rxcui": clean_rxcui, "relaSource": relaSource},
+            timeout=10,
+        )
+        if response.status_code != 200:
+            return []
+
+        infoList = response.json().get("rxclassDrugInfoList", {}).get("rxclassDrugInfo", [])
+        return extract_matching_classes(infoList, allowedTypesUpper)
+    except requests.RequestException:
+        return []
 
 
 if __name__ == "__main__":

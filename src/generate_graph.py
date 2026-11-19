@@ -1,6 +1,7 @@
 """Constructs a tripartite NetworkX graph of clinical trials, drugs, and conditions."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import pickle
@@ -12,7 +13,11 @@ from dotenv import load_dotenv, find_dotenv
 from loguru import logger
 import networkx as nx
 from read_aact import sample_trials
-from clinical_trial import get_trial_conditions, get_trial_interventions
+from clinical_trial import (
+    extract_clinical_info,
+    get_trial_conditions,
+    get_trial_interventions,
+)
 from rxnav import getApproximateMatch
 
 # TODO: Figure out what to do with COMBINATION_PRODUCT
@@ -145,18 +150,163 @@ def resolve_and_log_trials(
     return resolutionByDrugName
 
 
+def add_cross_trial_equivalence_edges(
+    graph: nx.Graph,
+    nodesByKey: Mapping[str, Sequence[str]],
+    edgeType: str,
+) -> None:
+    """Connects pairs of trial-scoped nodes across distinct trials that share the same concept."""
+    for key, nodes in nodesByKey.items():
+        uniqueNodes = list(dict.fromkeys(nodes))
+        if len(uniqueNodes) < 2:
+            continue
+        for i in range(len(uniqueNodes)):
+            for j in range(i + 1, len(uniqueNodes)):
+                graph.add_edge(
+                    uniqueNodes[i],
+                    uniqueNodes[j],
+                    edge_type=edgeType,
+                    label=edgeType,
+                )
+
+
+def assemble_annotated_graph(
+    targetNcts: Sequence[str],
+    trialRecordsByNct: Mapping[str, Mapping[str, Any]],
+    trialConditions: Sequence[tuple[str, str]],
+    annotationsByNct: Mapping[str, Mapping[str, Any]],
+) -> nx.Graph:
+    """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges."""
+    graph = nx.Graph()
+
+    condNodesByKey: dict[str, list[str]] = {}
+    intNodesByKey: dict[str, list[str]] = {}
+    rxNodesByKey: dict[str, list[str]] = {}
+    classNodesByKey: dict[str, list[str]] = {}
+
+    # 1. Trial nodes hydrated with clinical info
+    for nct in targetNcts:
+        trialInfo = dict(trialRecordsByNct.get(nct, {}))
+        graph.add_node(nct, node_type="trial", label=nct, **trialInfo)
+
+    # 2. Condition nodes (scoped per trial) and edges
+    for nct, condName in trialConditions:
+        if nct not in annotationsByNct:
+            continue
+        cleanCond = condName.strip()
+        condKey = cleanCond.lower()
+        nodeId = f"cond_{nct}_{condKey}"
+        if not graph.has_node(nodeId):
+            graph.add_node(
+                nodeId,
+                node_type="condition",
+                label=cleanCond,
+                condition=cleanCond,
+                nct_id=nct,
+            )
+        graph.add_edge(nct, nodeId, edge_type="has_condition", label="has_condition")
+        condNodesByKey.setdefault(condKey, []).append(nodeId)
+
+    # 3. Interventions, RxCUIs, and weighted RxClass edges
+    for nct in targetNcts:
+        annotationData = annotationsByNct.get(nct, {})
+        interventions = annotationData.get("interventions", [])
+
+        for idx, item in enumerate(interventions):
+            rawName = item.get("rawName") or ""
+            itype = item.get("interventionType") or ""
+            rxcui = str(item.get("rxcui") or "").strip()
+            matchedName = item.get("matchedName") or rawName
+            classes = item.get("classes", [])
+
+            # Scoped intervention node
+            intNodeId = f"int_{nct}_{idx}"
+            graph.add_node(
+                intNodeId,
+                node_type="intervention",
+                label=rawName,
+                raw_name=rawName,
+                intervention_type=itype,
+                nct_id=nct,
+            )
+            graph.add_edge(nct, intNodeId, edge_type="has_intervention", label="has_intervention")
+            intNodesByKey.setdefault(rawName.strip().lower(), []).append(intNodeId)
+
+            if not rxcui:
+                continue
+
+            # Scoped RxCUI node
+            rxNodeId = f"rx_{nct}_{rxcui}"
+            if not graph.has_node(rxNodeId):
+                graph.add_node(
+                    rxNodeId,
+                    node_type="rxcui",
+                    label=matchedName,
+                    rxcui=rxcui,
+                    name=matchedName,
+                    nct_id=nct,
+                )
+            graph.add_edge(intNodeId, rxNodeId, edge_type="resolved_to", label="resolved_to")
+            rxNodesByKey.setdefault(rxcui, []).append(rxNodeId)
+
+            # Scoped RxClass nodes and weighted edges
+            for cls in classes:
+                classId = str(cls.get("classId") or "").strip()
+                className = str(cls.get("className") or "").strip()
+                classType = str(cls.get("classType") or "").strip().upper()
+                rela = str(cls.get("rela") or "").strip()
+                score = float(cls.get("score") or 0.0)
+
+                if not classId:
+                    continue
+
+                classNodeId = f"class_{nct}_{classId}"
+                if not graph.has_node(classNodeId):
+                    graph.add_node(
+                        classNodeId,
+                        node_type="rxcui_class",
+                        label=className,
+                        class_id=classId,
+                        class_name=className,
+                        class_type=classType,
+                        nct_id=nct,
+                    )
+                classNodesByKey.setdefault(classId, []).append(classNodeId)
+
+                graph.add_edge(
+                    rxNodeId,
+                    classNodeId,
+                    weight=score,
+                    edge_type=rela,
+                    rela=rela,
+                    score=score,
+                    label=f"{rela} ({score:.2f})",
+                    class_type=classType,
+                )
+
+    # 4. Cross-trial equivalence edges (connecting unmerged instances)
+    add_cross_trial_equivalence_edges(graph, condNodesByKey, "same_condition")
+    add_cross_trial_equivalence_edges(graph, intNodesByKey, "same_intervention")
+    add_cross_trial_equivalence_edges(graph, rxNodesByKey, "same_rxcui")
+    add_cross_trial_equivalence_edges(graph, classNodesByKey, "same_class")
+
+    return graph
+
+
 def assemble_graph(
     ncts: Iterable[str],
     trial_drugs: Sequence[tuple[str, str, str]],
     trial_conditions: Sequence[tuple[str, str]],
     resolved_rxnorm: Mapping[str, Optional[dict[str, Any]]],
+    trial_records: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> nx.Graph:
     """Assembles a tripartite NetworkX graph connecting trials, drugs, and conditions."""
     graph = nx.Graph()
 
-    # 1. Study nodes
+    # 1. Trial nodes
     for nct in ncts:
-        graph.add_node(nct, node_type="study", label=nct)
+        trialInfo = dict(trial_records.get(nct, {})) if trial_records else {}
+        graph.add_node(nct, node_type="trial", label=nct, **trialInfo)
 
     # 2. RxCUI Drug nodes and edges
     for nct, raw_name, _ in trial_drugs:
@@ -197,12 +347,14 @@ def generate_graph(
     toExport: bool = False,
     toLog: bool = False,
     hasResults: bool = False,
+    annotations_path: Optional[Path | str] = None,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
-    If n is omitted (None), all matching trials are selected and processed.
-    If to_log (or toLog) is False (the default), all logging is suppressed.
-    If hasResults is True, restricts trials to those with posted summary results.
+    If annotations_path is specified, builds an undirected trial-scoped graph with Jev-scored
+    RxClasses (DISEASE, MoA, PE) and cross-trial equivalence edges (same_condition, same_intervention,
+    same_rxcui, same_class).
+    If annotations_path is omitted, builds the tripartite trial-drug-condition graph.
     """
     load_dotenv(find_dotenv())
 
@@ -230,7 +382,53 @@ def generate_graph(
     configure_logging(toLog, output_dir)
     rng = random.Random(seed)
 
-    # 1. Select or sample trials
+    browse_file = data_dir / "browse_conditions.txt"
+    raw_cond_file = data_dir / "conditions.txt"
+
+    # Branch A: Build from Jev annotations.json
+    if annotations_path:
+        ann_path = Path(annotations_path).expanduser().resolve()
+        if not ann_path.is_file():
+            raise FileNotFoundError(f"Annotations file not found: {ann_path}")
+
+        logger.info(f"Loading annotations from: {ann_path}")
+        with open(ann_path, "r", encoding="utf-8") as f:
+            annotationsByNct = json.load(f)
+
+        target_ncts = list(annotationsByNct.keys())
+        if n is not None:
+            target_ncts = target_ncts[:n]
+        logger.info(f"Building annotated graph for {len(target_ncts)} trials...")
+
+        # Hydrate trial records
+        trial_records = extract_clinical_info(target_ncts, data_dir)
+
+        # Extract conditions for target trials
+        trial_conditions, _, _ = get_trial_conditions(
+            set(target_ncts), browse_file, raw_cond_file
+        )
+
+        logger.info("Assembling annotated trial-scoped NetworkX graph...")
+        graph = assemble_annotated_graph(
+            targetNcts=target_ncts,
+            trialRecordsByNct=trial_records,
+            trialConditions=trial_conditions,
+            annotationsByNct=annotationsByNct,
+        )
+
+        logger.info(
+            f"Annotated Graph Summary: Total Nodes: {graph.number_of_nodes()} | Total Edges: {graph.number_of_edges()}"
+        )
+
+        if toExport:
+            pickle_path = output_dir / "aact_annotated_graph.pkl"
+            with open(pickle_path, "wb") as f:
+                pickle.dump(graph, f, protocol=pickle.HIGHEST_PROTOCOL)
+            logger.info(f"Saved annotated graph pickle to: {pickle_path}")
+
+        return graph
+
+    # Branch B: Standard unannotated graph generation
     logger.info(
         f"Sampling n={n} trials (seed={seed}, hasResults={hasResults})..."
         if n is not None
@@ -252,20 +450,19 @@ def generate_graph(
     else:
         logger.info(f"Selected {len(selected_ncts)} sampled trials.")
 
-    # 2. Extract interventions and conditions
+    # Hydrate trial clinical info for trial nodes
+    trial_records = extract_clinical_info(selected_ncts, data_dir)
+
     logger.info("Extracting candidate drug interventions...")
     interventions_file = data_dir / "interventions.txt"
     trial_all_ints = get_trial_interventions(selected_ncts, interventions_file)
     trial_drugs = [item for item in trial_all_ints if not item[2] or item[2] in CANDIDATE_DRUG_TYPES]
 
     logger.info("Extracting conditions (MeSH browse with raw condition fallback)...")
-    browse_file = data_dir / "browse_conditions.txt"
-    raw_cond_file = data_dir / "conditions.txt"
     trial_conditions, mesh_conditions, raw_conditions = get_trial_conditions(
         set(selected_ncts), browse_file, raw_cond_file
     )
 
-    # 3. Resolve interventions via RxNorm and log trial details (max_entries=10)
     logger.info(f"Resolving RxCUIs via RxNav API and logging trial audits (max_entries={max_entries})...")
     resolved_rxnorm = resolve_and_log_trials(
         selected_ncts=selected_ncts,
@@ -274,16 +471,13 @@ def generate_graph(
         max_entries=max_entries,
     )
 
-    # 4. Assemble graph
     logger.info("Assembling NetworkX graph...")
-    graph = assemble_graph(selected_ncts, trial_drugs, trial_conditions, resolved_rxnorm)
+    graph = assemble_graph(selected_ncts, trial_drugs, trial_conditions, resolved_rxnorm, trial_records=trial_records)
 
-    # 5. Summary logging
     logger.info(
         f"Graph Generation Summary: Total Nodes: {graph.number_of_nodes()} | Total Edges: {graph.number_of_edges()}"
     )
 
-    # 6. Export serialized graph if requested
     if toExport:
         pickle_path = output_dir / "aact_graph.pkl"
         with open(pickle_path, "wb") as f:
@@ -348,6 +542,13 @@ if __name__ == "__main__":
         dest="has_results",
         help="Restrict to trials that have posted summary results",
     )
+    parser.add_argument(
+        "--annotations",
+        type=str,
+        default=None,
+        dest="annotations_path",
+        help="Path to annotations.json to build the trial-scoped annotated graph",
+    )
 
     args = parser.parse_args()
 
@@ -360,4 +561,5 @@ if __name__ == "__main__":
         toExport=args.export,
         toLog=args.log,
         hasResults=args.has_results,
+        annotations_path=args.annotations_path,
     )

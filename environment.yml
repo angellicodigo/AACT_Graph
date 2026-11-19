@@ -2,7 +2,7 @@ name: aact
 channels:
   - conda-forge
 dependencies:
-  - python>=3.11
+  - python=3.12
   - psycopg2
   - python-dotenv
   - networkx
@@ -12,3 +12,9 @@ dependencies:
   - pyarrow
   - loguru
   - ipykernel
+  - pytest
+  - pip
+  - pip:
+      - vllm==0.27.1
+      - transformers==5.14.1
+      - marimo
