@@ -24,14 +24,16 @@ os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
 os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
 
-# Add repository root to sys.path so src imports succeed
+# Add repository root and src directory to sys.path so src imports succeed
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_DIR = REPO_ROOT / "src"
+for path_entry in (SRC_DIR, REPO_ROOT):
+    if str(path_entry) not in sys.path:
+        sys.path.insert(0, str(path_entry))
 
-from src.read_aact import sample_trials
-from src.clinical_trial import extract_clinical_info, get_trial_interventions
-from src.rxnav import getApproximateMatch, getRxClassesByRxcui
+from read_aact import sample_trials
+from clinical_trial import extract_clinical_info, get_trial_interventions
+from rxnav import getApproximateMatch, getRxClassesByRxcui
 
 try:
     from vllm import LLM, SamplingParams
@@ -445,6 +447,8 @@ def annotate_trials(
     """Runs Jev drug resolution and RxClass scoring across clinical trials."""
     dataDir = resolve_data_directory()
     outputPath = Path(output_path).resolve()
+    if outputPath.is_dir() or str(output_path).endswith(("/", "\\")):
+        outputPath = outputPath / "annotations.json"
     seed = random_seed if random_seed is not None else int(os.getenv("RANDOM_SEED", 42))
     rng = random.Random(seed)
 

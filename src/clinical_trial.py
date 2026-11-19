@@ -3,7 +3,10 @@
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence, Set
 import pandas as pd
-from read_aact import read_aact_df
+try:
+    from read_aact import read_aact_df
+except ModuleNotFoundError:
+    from src.read_aact import read_aact_df
 
 
 # ---------------------------------------------------------------------------

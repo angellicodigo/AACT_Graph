@@ -12,13 +12,22 @@ from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
 from loguru import logger
 import networkx as nx
-from read_aact import sample_trials
-from clinical_trial import (
-    extract_clinical_info,
-    get_trial_conditions,
-    get_trial_interventions,
-)
-from rxnav import getApproximateMatch
+try:
+    from read_aact import sample_trials
+    from clinical_trial import (
+        extract_clinical_info,
+        get_trial_conditions,
+        get_trial_interventions,
+    )
+    from rxnav import getApproximateMatch
+except ModuleNotFoundError:
+    from src.read_aact import sample_trials
+    from src.clinical_trial import (
+        extract_clinical_info,
+        get_trial_conditions,
+        get_trial_interventions,
+    )
+    from src.rxnav import getApproximateMatch
 
 # TODO: Figure out what to do with COMBINATION_PRODUCT
 CANDIDATE_DRUG_TYPES = frozenset(
