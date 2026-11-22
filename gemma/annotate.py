@@ -92,7 +92,7 @@ def initialize_gemma_engine(modelPath: str) -> tuple[Any, Any]:
 
 
 def clean_token_text(rawToken: str) -> str:
-    return rawToken.strip().rstrip(").:").upper()
+    return rawToken.strip().lstrip("\u2581").strip().rstrip(").:").upper()
 
 
 def format_option_line(index: int, option: DecisionOption) -> str:
@@ -455,11 +455,12 @@ def annotate_trials(
     # 1. Initialize Gemma engine if not passed
     if llm is None or samplingParams is None:
         modelPath = resolve_model_path()
-        print(f"Loading Gemma model from: {modelPath}")
+        print(f"Loading Gemma model from: {modelPath}", flush=True)
         llm, samplingParams = initialize_gemma_engine(modelPath)
 
     # 2. Sample eligible trials
     studiesFile = dataDir / "studies.txt"
+    print(f"Sampling eligible trials from: {studiesFile}", flush=True)
     selectedNcts = sample_trials(
         n=n,
         study_types=study_types,
@@ -468,13 +469,15 @@ def annotate_trials(
         rng=rng,
         has_results=hasResults,
     )
-    print(f"Processing {len(selectedNcts)} trials...")
+    print(f"Selected {len(selectedNcts)} trials. Hydrating clinical info from {dataDir}...", flush=True)
 
     # 3. Hydrate trial clinical info for context
     trialRecordsByNct = extract_clinical_info(selectedNcts, dataDir)
+    print(f"Hydrated clinical records for {len(trialRecordsByNct)} trials.", flush=True)
 
     # 4. Extract drug interventions
     interventionsFile = dataDir / "interventions.txt"
+    print(f"Extracting drug interventions from: {interventionsFile}", flush=True)
     allInterventions = get_trial_interventions(selectedNcts, interventionsFile)
     trialDrugs = [
         (nct, rawName, itype)
@@ -485,6 +488,7 @@ def annotate_trials(
     drugsByNct: dict[str, list[tuple[str, str]]] = {}
     for nct, rawName, itype in trialDrugs:
         drugsByNct.setdefault(nct, []).append((rawName, itype))
+    print(f"Found {len(trialDrugs)} candidate interventions across {len(drugsByNct)} trials.", flush=True)
 
     # Load existing checkpoint if present
     annotationsByNct: dict[str, Any] = {}
@@ -492,13 +496,15 @@ def annotate_trials(
         try:
             with open(outputPath, "r", encoding="utf-8") as f:
                 annotationsByNct = json.load(f)
-            print(f"Loaded existing checkpoint with {len(annotationsByNct)} trials.")
+            annotatedCount = sum(1 for d in annotationsByNct.values() if d.get("interventions"))
+            print(f"Loaded existing checkpoint: {annotatedCount} annotated ({len(annotationsByNct)} processed).", flush=True)
         except Exception:
             annotationsByNct = {}
 
     # 5. Process trials with Jev
     totalTrials = len(selectedNcts)
     processedSinceCheckpoint = 0
+    print(f"Starting trial annotation loop ({totalTrials} trials to evaluate)...", flush=True)
 
     for idx, nct in enumerate(selectedNcts, start=1):
         if nct in annotationsByNct:
@@ -521,21 +527,30 @@ def annotate_trials(
             if resolution:
                 matchedInterventions.append(resolution)
 
-        # Only add trial if it has at least one validated match
-        if matchedInterventions:
-            annotationsByNct[nct] = {
-                "interventions": matchedInterventions,
-            }
+        # Record trial so checkpoint and resumption skip already processed trials
+        annotationsByNct[nct] = {
+            "interventions": matchedInterventions,
+        }
 
         processedSinceCheckpoint += 1
         if processedSinceCheckpoint >= checkpoint_interval:
             save_checkpoint(annotationsByNct, outputPath)
             processedSinceCheckpoint = 0
-            print(f"[{idx}/{totalTrials}] Saved checkpoint: {len(annotationsByNct)} trials annotated.")
+            annotatedCount = sum(1 for d in annotationsByNct.values() if d.get("interventions"))
+            print(
+                f"[{idx}/{totalTrials}] Saved checkpoint: {annotatedCount} trials annotated "
+                f"({len(annotationsByNct)} processed).",
+                flush=True,
+            )
 
     # Final save
     save_checkpoint(annotationsByNct, outputPath)
-    print(f"Annotation complete! Successfully annotated {len(annotationsByNct)} trials to: {outputPath}")
+    annotatedCount = sum(1 for d in annotationsByNct.values() if d.get("interventions"))
+    print(
+        f"Annotation complete! Successfully annotated {annotatedCount} trials "
+        f"({len(annotationsByNct)} processed) to: {outputPath}",
+        flush=True,
+    )
     return annotationsByNct
 
 

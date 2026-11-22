@@ -7,7 +7,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 session = requests.Session()
-session.trust_env = False 
+session.trust_env = True 
 max_connections = 10
 adapter = HTTPAdapter(
     pool_connections=max_connections,
