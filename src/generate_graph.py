@@ -4,14 +4,14 @@ import argparse
 import json
 import os
 from pathlib import Path
-import pickle
 import random
 import sys
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple
 from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
 from loguru import logger
 import networkx as nx
+import pandas as pd
 try:
     from read_aact import sample_trials
     from clinical_trial import (
@@ -39,6 +39,49 @@ CANDIDATE_DRUG_TYPES = frozenset(
         "OTHER"
     }
 )
+
+
+def export_graph_to_parquet(graph: nx.Graph, output_dir: Path, base_name: str = "aact_annotated_graph") -> Tuple[Path, Path]:
+    """Serializes NetworkX graph nodes and edges into fast columnar Parquet tables."""
+    nodes_path = output_dir / f"{base_name}_nodes.parquet"
+    edges_path = output_dir / f"{base_name}_edges.parquet"
+
+    node_records = []
+    for node, data in graph.nodes(data=True):
+        record = {"node_id": str(node)}
+        record.update(data)
+        node_records.append(record)
+
+    edge_records = []
+    for u, v, data in graph.edges(data=True):
+        record = {"source": str(u), "target": str(v)}
+        record.update(data)
+        edge_records.append(record)
+
+    pd.DataFrame(node_records).to_parquet(nodes_path, index=False)
+    pd.DataFrame(edge_records).to_parquet(edges_path, index=False)
+    return nodes_path, edges_path
+
+
+def load_graph_from_parquet(nodes_path: Path, edges_path: Path) -> nx.Graph:
+    """Reconstructs NetworkX graph directly from nodes and edges Parquet tables."""
+    df_nodes = pd.read_parquet(nodes_path)
+    df_edges = pd.read_parquet(edges_path)
+
+    graph = nx.Graph()
+    for row in df_nodes.to_dict(orient="records"):
+        node_id = row.pop("node_id")
+        # filter out nan attributes
+        clean_attrs = {k: v for k, v in row.items() if pd.notna(v)}
+        graph.add_node(node_id, **clean_attrs)
+
+    for row in df_edges.to_dict(orient="records"):
+        source = row.pop("source")
+        target = row.pop("target")
+        clean_attrs = {k: v for k, v in row.items() if pd.notna(v)}
+        graph.add_edge(source, target, **clean_attrs)
+
+    return graph
 
 
 def configure_logging(to_log: bool, output_dir: Path) -> None:
@@ -430,10 +473,8 @@ def generate_graph(
         )
 
         if toExport:
-            pickle_path = output_dir / "aact_annotated_graph.pkl"
-            with open(pickle_path, "wb") as f:
-                pickle.dump(graph, f, protocol=pickle.HIGHEST_PROTOCOL)
-            logger.info(f"Saved annotated graph pickle to: {pickle_path}")
+            nodes_p, edges_p = export_graph_to_parquet(graph, output_dir, "aact_annotated_graph")
+            logger.info(f"Saved annotated graph Parquet tables to: {nodes_p} and {edges_p}")
 
         return graph
 
@@ -488,10 +529,8 @@ def generate_graph(
     )
 
     if toExport:
-        pickle_path = output_dir / "aact_graph.pkl"
-        with open(pickle_path, "wb") as f:
-            pickle.dump(graph, f, protocol=pickle.HIGHEST_PROTOCOL)
-        logger.info(f"Saved graph pickle to: {pickle_path}")
+        nodes_p, edges_p = export_graph_to_parquet(graph, output_dir, "aact_graph")
+        logger.info(f"Saved graph Parquet tables to: {nodes_p} and {edges_p}")
 
     return graph
 
@@ -537,7 +576,7 @@ if __name__ == "__main__":
         "--export",
         action="store_true",
         dest="export",
-        help="Save the graph as a pickle file",
+        help="Save the graph as Parquet tables (nodes and edges)",
     )
     parser.add_argument(
         "--log",
