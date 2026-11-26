@@ -11,7 +11,15 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from rxnav import getRxClassesByRxcui
-from generate_graph import assemble_annotated_graph, generate_graph
+from generate_graph import (
+    add_cross_trial_equivalence_edges,
+    assemble_annotated_graph,
+    export_graph_to_parquet,
+    generate_graph,
+    load_graph_from_parquet,
+    scan_ncts_from_annotations,
+    stream_annotations_from_file,
+)
 
 
 def test_get_rx_classes_by_rxcui() -> None:
@@ -211,3 +219,98 @@ def test_generate_graph_from_annotations_file(tmp_path: Path) -> None:
     assert graph.number_of_nodes() >= 3
     assert graph.has_node("NCT00000001")
     assert graph.nodes["NCT00000001"]["node_type"] == "trial"
+
+
+def test_stream_annotations_from_file(tmp_path: Path) -> None:
+    """Tests chunked streaming of annotations from standard JSON and max_trials early exit."""
+    mock_data = {
+        f"NCT0000000{i}": {
+            "interventions": [{"rawName": f"Drug_{i}", "rxcui": str(1000 + i)}]
+        }
+        for i in range(1, 6)
+    }
+    json_path = tmp_path / "mock_annotations.json"
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(mock_data, f, indent=2)
+
+    # 1. Test streaming all items
+    items = list(stream_annotations_from_file(json_path))
+    assert len(items) == 5
+    assert items[0][0] == "NCT00000001"
+    assert items[4][0] == "NCT00000005"
+    assert items[0][1]["interventions"][0]["rawName"] == "Drug_1"
+
+    # 2. Test max_trials early termination
+    items_limited = list(stream_annotations_from_file(json_path, max_trials=2))
+    assert len(items_limited) == 2
+    assert items_limited[0][0] == "NCT00000001"
+    assert items_limited[1][0] == "NCT00000002"
+
+
+def test_scan_ncts_from_annotations(tmp_path: Path) -> None:
+    """Tests fast scanning of trial NCT IDs without decoding the JSON payload."""
+    mock_data = {
+        f"NCT000000{i:02d}": {"interventions": []}
+        for i in range(1, 21)
+    }
+    json_path = tmp_path / "mock_annotations.json"
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(mock_data, f)
+
+    # Scan all NCTs
+    ncts = scan_ncts_from_annotations(json_path)
+    assert len(ncts) == 20
+    assert ncts[0] == "NCT00000001"
+    assert ncts[-1] == "NCT00000020"
+
+    # Scan with max_trials
+    ncts_limited = scan_ncts_from_annotations(json_path, max_trials=5)
+    assert len(ncts_limited) == 5
+    assert ncts_limited == [f"NCT000000{i:02d}" for i in range(1, 6)]
+
+
+def test_cross_trial_equivalence_clique_capping() -> None:
+    """Tests that max_clique_size bounds connections to a star topology when exceeded."""
+    import networkx as nx
+
+    # Case A: Below limit -> full clique (4 nodes -> 6 edges)
+    graph_a = nx.Graph()
+    for n in ["n1", "n2", "n3", "n4"]:
+        graph_a.add_node(n)
+    nodes_by_key = {"concept_1": ["n1", "n2", "n3", "n4"]}
+    add_cross_trial_equivalence_edges(graph_a, nodes_by_key, "same_concept", max_clique_size=5)
+    assert graph_a.number_of_edges() == 6
+
+    # Case B: Exceeds limit -> star hub (4 nodes -> 3 edges instead of 6)
+    graph_b = nx.Graph()
+    for n in ["n1", "n2", "n3", "n4"]:
+        graph_b.add_node(n)
+    add_cross_trial_equivalence_edges(graph_b, nodes_by_key, "same_concept", max_clique_size=3)
+    assert graph_b.number_of_edges() == 3
+    # Check that n1 acts as the hub
+    assert graph_b.has_edge("n1", "n2")
+    assert graph_b.has_edge("n1", "n3")
+    assert graph_b.has_edge("n1", "n4")
+    assert not graph_b.has_edge("n2", "n3")
+
+
+def test_batch_parquet_export_roundtrip(tmp_path: Path) -> None:
+    """Tests that export_graph_to_parquet writes in batches and load_graph_from_parquet reads back correctly."""
+    import networkx as nx
+
+    graph = nx.Graph()
+    for i in range(100):
+        graph.add_node(f"node_{i}", node_type="trial", score=float(i))
+    for i in range(99):
+        graph.add_edge(f"node_{i}", f"node_{i+1}", edge_type="connected", weight=1.0)
+
+    nodes_path, edges_path = export_graph_to_parquet(graph, tmp_path, "test_graph", batch_size=25)
+    assert nodes_path.is_file()
+    assert edges_path.is_file()
+
+    reloaded = load_graph_from_parquet(nodes_path, edges_path)
+    assert reloaded.number_of_nodes() == 100
+    assert reloaded.number_of_edges() == 99
+    assert reloaded.nodes["node_10"]["node_type"] == "trial"
+    assert reloaded.nodes["node_10"]["score"] == 10.0
+    assert reloaded.edges["node_0", "node_1"]["edge_type"] == "connected"

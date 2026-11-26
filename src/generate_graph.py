@@ -1,12 +1,15 @@
 """Constructs a tripartite NetworkX graph of clinical trials, drugs, and conditions."""
 
 import argparse
+import gc
+import itertools
 import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
-from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
 from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
 from loguru import logger
@@ -41,25 +44,263 @@ CANDIDATE_DRUG_TYPES = frozenset(
 )
 
 
-def export_graph_to_parquet(graph: nx.Graph, output_dir: Path, base_name: str = "aact_annotated_graph") -> Tuple[Path, Path]:
-    """Serializes NetworkX graph nodes and edges into fast columnar Parquet tables."""
+def get_memory_usage_mb() -> Optional[float]:
+    """Returns current process RSS memory in megabytes if psutil is available."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / (1024 * 1024)
+    except Exception:
+        return None
+
+
+def format_memory_notice(prefix: str = "Memory RSS") -> str:
+    """Formats an informational string reporting current memory usage."""
+    mem = get_memory_usage_mb()
+    return f"{prefix}: {mem:.1f} MB" if mem is not None else ""
+
+
+def stream_annotations_from_file(
+    file_path: Path | str,
+    max_trials: Optional[int] = None,
+    chunk_size: int = 65536,
+) -> Iterator[Tuple[str, dict[str, Any]]]:
+    """Incrementally yields (nct_id, annotation_dict) from a JSON object or JSONL file without loading the whole file into RAM."""
+    path = Path(file_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Annotations file not found: {path}")
+
+    # Use ijson if installed for fast streaming
+    try:
+        import ijson
+        count = 0
+        with open(path, "rb") as f:
+            for k, v in ijson.kvitems(f, ""):
+                yield str(k), v
+                count += 1
+                if max_trials is not None and count >= max_trials:
+                    return
+        return
+    except ImportError:
+        pass
+
+    decoder = json.JSONDecoder()
+    count = 0
+
+    with open(path, "r", encoding="utf-8") as f:
+        buffer = ""
+        # Find opening '{'
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                return
+            buffer += chunk
+            brace_pos = buffer.find("{")
+            if brace_pos != -1:
+                buffer = buffer[brace_pos + 1:]
+                break
+
+        while True:
+            # Skip whitespace and commas
+            while True:
+                buffer = buffer.lstrip(" \t\r\n,")
+                if buffer:
+                    break
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    return
+                buffer += chunk
+
+            if buffer.startswith("}"):
+                break
+
+            # Decode key
+            while True:
+                try:
+                    key, end_idx = decoder.raw_decode(buffer)
+                    buffer = buffer[end_idx:]
+                    break
+                except json.JSONDecodeError:
+                    chunk = f.read(chunk_size)
+                    if not chunk:
+                        return
+                    buffer += chunk
+
+            # Skip colon
+            while True:
+                buffer = buffer.lstrip(" \t\r\n")
+                if buffer:
+                    if buffer.startswith(":"):
+                        buffer = buffer[1:]
+                        break
+                    else:
+                        raise ValueError(f"Expected ':', got '{buffer[0]}'")
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    return
+                buffer += chunk
+
+            # Decode value
+            while True:
+                buffer = buffer.lstrip(" \t\r\n")
+                if not buffer:
+                    chunk = f.read(chunk_size)
+                    if not chunk:
+                        return
+                    buffer += chunk
+                    continue
+                try:
+                    val, end_idx = decoder.raw_decode(buffer)
+                    buffer = buffer[end_idx:]
+                    yield str(key), val
+                    count += 1
+                    if max_trials is not None and count >= max_trials:
+                        return
+                    break
+                except json.JSONDecodeError:
+                    chunk = f.read(chunk_size)
+                    if not chunk:
+                        return
+                    buffer += chunk
+
+
+def scan_ncts_from_annotations(
+    file_path: Path | str,
+    max_trials: Optional[int] = None,
+    chunk_size: int = 65536,
+) -> list[str]:
+    """Extracts trial NCT IDs from annotations with minimal memory overhead."""
+    path = Path(file_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Annotations file not found: {path}")
+
+    pattern = re.compile(r'"(NCT\d{8})"\s*:')
+    ncts: list[str] = []
+    seen: set[str] = set()
+    leftover = ""
+
+    with open(path, "r", encoding="utf-8") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            text = leftover + chunk
+            for match in pattern.finditer(text):
+                nct = match.group(1)
+                if nct not in seen:
+                    seen.add(nct)
+                    ncts.append(nct)
+                    if max_trials is not None and len(ncts) >= max_trials:
+                        return ncts
+            leftover = text[-32:] if len(text) >= 32 else text
+
+    # Fallback to streaming keys if regex scan found no matches (e.g. non-standard or mock keys)
+    if not ncts:
+        for nct, _ in stream_annotations_from_file(path, max_trials=max_trials, chunk_size=chunk_size):
+            if nct not in seen:
+                seen.add(nct)
+                ncts.append(nct)
+
+    return ncts
+
+
+def export_nodes_to_parquet(graph: nx.Graph, nodes_path: Path, batch_size: int = 100000) -> None:
+    """Exports graph nodes to Parquet in bounded-memory batches."""
+    batch_records: list[dict[str, Any]] = []
+
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        writer: Optional[pq.ParquetWriter] = None
+        for node, data in graph.nodes(data=True):
+            record = {"node_id": str(node)}
+            record.update(data)
+            batch_records.append(record)
+
+            if len(batch_records) >= batch_size:
+                df_batch = pd.DataFrame(batch_records)
+                table = pa.Table.from_pandas(df_batch, preserve_index=False)
+                if writer is None:
+                    writer = pq.ParquetWriter(nodes_path, table.schema)
+                writer.write_table(table)
+                batch_records.clear()
+
+        if batch_records:
+            df_batch = pd.DataFrame(batch_records)
+            table = pa.Table.from_pandas(df_batch, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(nodes_path, table.schema)
+            writer.write_table(table)
+            batch_records.clear()
+
+        if writer is not None:
+            writer.close()
+        elif not nodes_path.exists():
+            pd.DataFrame(columns=["node_id"]).to_parquet(nodes_path, index=False)
+    except Exception:
+        records = []
+        for node, data in graph.nodes(data=True):
+            rec = {"node_id": str(node)}
+            rec.update(data)
+            records.append(rec)
+        pd.DataFrame(records).to_parquet(nodes_path, index=False)
+
+
+def export_edges_to_parquet(graph: nx.Graph, edges_path: Path, batch_size: int = 100000) -> None:
+    """Exports graph edges to Parquet in bounded-memory batches."""
+    batch_records: list[dict[str, Any]] = []
+
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        writer: Optional[pq.ParquetWriter] = None
+        for u, v, data in graph.edges(data=True):
+            record = {"source": str(u), "target": str(v)}
+            record.update(data)
+            batch_records.append(record)
+
+            if len(batch_records) >= batch_size:
+                df_batch = pd.DataFrame(batch_records)
+                table = pa.Table.from_pandas(df_batch, preserve_index=False)
+                if writer is None:
+                    writer = pq.ParquetWriter(edges_path, table.schema)
+                writer.write_table(table)
+                batch_records.clear()
+
+        if batch_records:
+            df_batch = pd.DataFrame(batch_records)
+            table = pa.Table.from_pandas(df_batch, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(edges_path, table.schema)
+            writer.write_table(table)
+            batch_records.clear()
+
+        if writer is not None:
+            writer.close()
+        elif not edges_path.exists():
+            pd.DataFrame(columns=["source", "target"]).to_parquet(edges_path, index=False)
+    except Exception:
+        records = []
+        for u, v, data in graph.edges(data=True):
+            rec = {"source": str(u), "target": str(v)}
+            rec.update(data)
+            records.append(rec)
+        pd.DataFrame(records).to_parquet(edges_path, index=False)
+
+
+def export_graph_to_parquet(
+    graph: nx.Graph,
+    output_dir: Path,
+    base_name: str = "aact_annotated_graph",
+    batch_size: int = 100000,
+) -> Tuple[Path, Path]:
+    """Serializes NetworkX graph nodes and edges into fast columnar Parquet tables in streaming batches."""
     nodes_path = output_dir / f"{base_name}_nodes.parquet"
     edges_path = output_dir / f"{base_name}_edges.parquet"
 
-    node_records = []
-    for node, data in graph.nodes(data=True):
-        record = {"node_id": str(node)}
-        record.update(data)
-        node_records.append(record)
-
-    edge_records = []
-    for u, v, data in graph.edges(data=True):
-        record = {"source": str(u), "target": str(v)}
-        record.update(data)
-        edge_records.append(record)
-
-    pd.DataFrame(node_records).to_parquet(nodes_path, index=False)
-    pd.DataFrame(edge_records).to_parquet(edges_path, index=False)
+    export_nodes_to_parquet(graph, nodes_path, batch_size=batch_size)
+    export_edges_to_parquet(graph, edges_path, batch_size=batch_size)
     return nodes_path, edges_path
 
 
@@ -206,46 +447,72 @@ def add_cross_trial_equivalence_edges(
     graph: nx.Graph,
     nodesByKey: Mapping[str, Sequence[str]],
     edgeType: str,
+    max_clique_size: Optional[int] = None,
 ) -> None:
-    """Connects pairs of trial-scoped nodes across distinct trials that share the same concept."""
+    """Connects pairs of trial-scoped nodes across distinct trials that share the same concept.
+
+    If max_clique_size is set and the number of nodes sharing a concept exceeds it,
+    nodes are linked via a hub node in a star topology to prevent quadratic edge explosion.
+    """
     for key, nodes in nodesByKey.items():
         uniqueNodes = list(dict.fromkeys(nodes))
-        if len(uniqueNodes) < 2:
+        nodeCount = len(uniqueNodes)
+        if nodeCount < 2:
             continue
-        for i in range(len(uniqueNodes)):
-            for j in range(i + 1, len(uniqueNodes)):
+
+        if max_clique_size is not None and nodeCount > max_clique_size:
+            logger.warning(
+                f"Concept '{key}' has {nodeCount} instances (exceeds max_clique_size={max_clique_size}). "
+                f"Connecting via star hub topology to avoid quadratic memory explosion."
+            )
+            hubNode = uniqueNodes[0]
+            for leafNode in uniqueNodes[1:]:
                 graph.add_edge(
-                    uniqueNodes[i],
-                    uniqueNodes[j],
+                    hubNode,
+                    leafNode,
                     edge_type=edgeType,
                     label=edgeType,
                 )
+            continue
+
+        for u, v in itertools.combinations(uniqueNodes, 2):
+            graph.add_edge(
+                u,
+                v,
+                edge_type=edgeType,
+                label=edgeType,
+            )
 
 
-def assemble_annotated_graph(
-    targetNcts: Sequence[str],
+def index_conditions_by_nct(trialConditions: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
+    """Groups trial conditions by NCT ID."""
+    conditionsByNct: dict[str, list[str]] = {}
+    for nct, condName in trialConditions:
+        cleanCond = condName.strip()
+        if cleanCond:
+            conditionsByNct.setdefault(nct, []).append(cleanCond)
+    return conditionsByNct
+
+
+def attach_trial_node(
+    graph: nx.Graph,
+    nct: str,
     trialRecordsByNct: Mapping[str, Mapping[str, Any]],
-    trialConditions: Sequence[tuple[str, str]],
-    annotationsByNct: Mapping[str, Mapping[str, Any]],
-) -> nx.Graph:
-    """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges."""
-    graph = nx.Graph()
-
-    condNodesByKey: dict[str, list[str]] = {}
-    intNodesByKey: dict[str, list[str]] = {}
-    rxNodesByKey: dict[str, list[str]] = {}
-    classNodesByKey: dict[str, list[str]] = {}
-
-    # 1. Trial nodes hydrated with clinical info
-    for nct in targetNcts:
+) -> None:
+    """Adds a trial node hydrated with its clinical record."""
+    if not graph.has_node(nct):
         trialInfo = dict(trialRecordsByNct.get(nct, {}))
         graph.add_node(nct, node_type="trial", label=nct, **trialInfo)
 
-    # 2. Condition nodes (scoped per trial) and edges
-    for nct, condName in trialConditions:
-        if nct not in annotationsByNct:
-            continue
-        cleanCond = condName.strip()
+
+def attach_condition_nodes_for_trial(
+    graph: nx.Graph,
+    nct: str,
+    conditions: Sequence[str],
+    condNodesByKey: dict[str, list[str]],
+) -> None:
+    """Attaches trial-scoped condition nodes and records their equivalence keys."""
+    for cleanCond in conditions:
         condKey = cleanCond.lower()
         nodeId = f"cond_{nct}_{condKey}"
         if not graph.has_node(nodeId):
@@ -259,88 +526,147 @@ def assemble_annotated_graph(
         graph.add_edge(nct, nodeId, edge_type="has_condition", label="has_condition")
         condNodesByKey.setdefault(condKey, []).append(nodeId)
 
-    # 3. Interventions, RxCUIs, and weighted RxClass edges
-    for nct in targetNcts:
-        annotationData = annotationsByNct.get(nct, {})
-        interventions = annotationData.get("interventions", [])
 
-        for idx, item in enumerate(interventions):
-            rawName = item.get("rawName") or ""
-            itype = item.get("interventionType") or ""
-            rxcui = str(item.get("rxcui") or "").strip()
-            matchedName = item.get("matchedName") or rawName
-            classes = item.get("classes", [])
+def attach_intervention_hierarchy_for_trial(
+    graph: nx.Graph,
+    nct: str,
+    interventions: Sequence[Mapping[str, Any]],
+    intNodesByKey: dict[str, list[str]],
+    rxNodesByKey: dict[str, list[str]],
+    classNodesByKey: dict[str, list[str]],
+) -> None:
+    """Attaches trial-scoped intervention, RxCUI, and RxClass nodes with weighted edges."""
+    for idx, item in enumerate(interventions):
+        rawName = item.get("rawName") or ""
+        itype = item.get("interventionType") or ""
+        rxcui = str(item.get("rxcui") or "").strip()
+        matchedName = item.get("matchedName") or rawName
+        classes = item.get("classes", [])
 
-            # Scoped intervention node
-            intNodeId = f"int_{nct}_{idx}"
+        # Scoped intervention node
+        intNodeId = f"int_{nct}_{idx}"
+        graph.add_node(
+            intNodeId,
+            node_type="intervention",
+            label=rawName,
+            raw_name=rawName,
+            intervention_type=itype,
+            nct_id=nct,
+        )
+        graph.add_edge(nct, intNodeId, edge_type="has_intervention", label="has_intervention")
+        intNodesByKey.setdefault(rawName.strip().lower(), []).append(intNodeId)
+
+        if not rxcui:
+            continue
+
+        # Scoped RxCUI node
+        rxNodeId = f"rx_{nct}_{rxcui}"
+        if not graph.has_node(rxNodeId):
             graph.add_node(
-                intNodeId,
-                node_type="intervention",
-                label=rawName,
-                raw_name=rawName,
-                intervention_type=itype,
+                rxNodeId,
+                node_type="rxcui",
+                label=matchedName,
+                rxcui=rxcui,
+                name=matchedName,
                 nct_id=nct,
             )
-            graph.add_edge(nct, intNodeId, edge_type="has_intervention", label="has_intervention")
-            intNodesByKey.setdefault(rawName.strip().lower(), []).append(intNodeId)
+        graph.add_edge(intNodeId, rxNodeId, edge_type="resolved_to", label="resolved_to")
+        rxNodesByKey.setdefault(rxcui, []).append(rxNodeId)
 
-            if not rxcui:
+        # Scoped RxClass nodes and weighted edges
+        for cls in classes:
+            classId = str(cls.get("classId") or "").strip()
+            className = str(cls.get("className") or "").strip()
+            classType = str(cls.get("classType") or "").strip().upper()
+            rela = str(cls.get("rela") or "").strip()
+            score = float(cls.get("score") or 0.0)
+
+            if not classId:
                 continue
 
-            # Scoped RxCUI node
-            rxNodeId = f"rx_{nct}_{rxcui}"
-            if not graph.has_node(rxNodeId):
+            classNodeId = f"class_{nct}_{classId}"
+            if not graph.has_node(classNodeId):
                 graph.add_node(
-                    rxNodeId,
-                    node_type="rxcui",
-                    label=matchedName,
-                    rxcui=rxcui,
-                    name=matchedName,
+                    classNodeId,
+                    node_type="rxcui_class",
+                    label=className,
+                    class_id=classId,
+                    class_name=className,
+                    class_type=classType,
                     nct_id=nct,
                 )
-            graph.add_edge(intNodeId, rxNodeId, edge_type="resolved_to", label="resolved_to")
-            rxNodesByKey.setdefault(rxcui, []).append(rxNodeId)
+            classNodesByKey.setdefault(classId, []).append(classNodeId)
 
-            # Scoped RxClass nodes and weighted edges
-            for cls in classes:
-                classId = str(cls.get("classId") or "").strip()
-                className = str(cls.get("className") or "").strip()
-                classType = str(cls.get("classType") or "").strip().upper()
-                rela = str(cls.get("rela") or "").strip()
-                score = float(cls.get("score") or 0.0)
+            graph.add_edge(
+                rxNodeId,
+                classNodeId,
+                weight=score,
+                edge_type=rela,
+                rela=rela,
+                score=score,
+                label=f"{rela} ({score:.2f})",
+                class_type=classType,
+            )
 
-                if not classId:
-                    continue
 
-                classNodeId = f"class_{nct}_{classId}"
-                if not graph.has_node(classNodeId):
-                    graph.add_node(
-                        classNodeId,
-                        node_type="rxcui_class",
-                        label=className,
-                        class_id=classId,
-                        class_name=className,
-                        class_type=classType,
-                        nct_id=nct,
-                    )
-                classNodesByKey.setdefault(classId, []).append(classNodeId)
+def assemble_annotated_graph(
+    targetNcts: Sequence[str],
+    trialRecordsByNct: Mapping[str, Mapping[str, Any]],
+    trialConditions: Sequence[tuple[str, str]],
+    annotationsByNct: Mapping[str, Mapping[str, Any]] | Iterable[tuple[str, Mapping[str, Any]]],
+    max_clique_size: Optional[int] = None,
+) -> nx.Graph:
+    """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges."""
+    graph = nx.Graph()
 
-                graph.add_edge(
-                    rxNodeId,
-                    classNodeId,
-                    weight=score,
-                    edge_type=rela,
-                    rela=rela,
-                    score=score,
-                    label=f"{rela} ({score:.2f})",
-                    class_type=classType,
-                )
+    condNodesByKey: dict[str, list[str]] = {}
+    intNodesByKey: dict[str, list[str]] = {}
+    rxNodesByKey: dict[str, list[str]] = {}
+    classNodesByKey: dict[str, list[str]] = {}
 
-    # 4. Cross-trial equivalence edges (connecting unmerged instances)
-    add_cross_trial_equivalence_edges(graph, condNodesByKey, "same_condition")
-    add_cross_trial_equivalence_edges(graph, intNodesByKey, "same_intervention")
-    add_cross_trial_equivalence_edges(graph, rxNodesByKey, "same_rxcui")
-    add_cross_trial_equivalence_edges(graph, classNodesByKey, "same_class")
+    conditionsByNct = index_conditions_by_nct(trialConditions)
+    processedNcts: set[str] = set()
+
+    annotationItems: Iterable[tuple[str, Mapping[str, Any]]]
+    if isinstance(annotationsByNct, Mapping):
+        annotationItems = annotationsByNct.items()
+    else:
+        annotationItems = annotationsByNct
+
+    targetNctSet = set(targetNcts) if targetNcts else None
+
+    # Stream or iterate trial annotations one-by-one to maintain bounded memory
+    for nct, annotationData in annotationItems:
+        if targetNctSet is not None and nct not in targetNctSet:
+            continue
+
+        attach_trial_node(graph, nct, trialRecordsByNct)
+        trialConditionsList = conditionsByNct.get(nct, [])
+        attach_condition_nodes_for_trial(graph, nct, trialConditionsList, condNodesByKey)
+
+        interventions = annotationData.get("interventions", [])
+        attach_intervention_hierarchy_for_trial(
+            graph,
+            nct,
+            interventions,
+            intNodesByKey,
+            rxNodesByKey,
+            classNodesByKey,
+        )
+        processedNcts.add(nct)
+
+    # Ensure all targetNcts exist in the graph even if they had no intervention annotations
+    for nct in targetNcts:
+        if nct not in processedNcts:
+            attach_trial_node(graph, nct, trialRecordsByNct)
+            trialConditionsList = conditionsByNct.get(nct, [])
+            attach_condition_nodes_for_trial(graph, nct, trialConditionsList, condNodesByKey)
+
+    # Cross-trial equivalence edges (connecting unmerged instances)
+    add_cross_trial_equivalence_edges(graph, condNodesByKey, "same_condition", max_clique_size=max_clique_size)
+    add_cross_trial_equivalence_edges(graph, intNodesByKey, "same_intervention", max_clique_size=max_clique_size)
+    add_cross_trial_equivalence_edges(graph, rxNodesByKey, "same_rxcui", max_clique_size=max_clique_size)
+    add_cross_trial_equivalence_edges(graph, classNodesByKey, "same_class", max_clique_size=max_clique_size)
 
     return graph
 
@@ -400,6 +726,7 @@ def generate_graph(
     toLog: bool = False,
     hasResults: bool = False,
     annotations_path: Optional[Path | str] = None,
+    max_clique_size: Optional[int] = None,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
@@ -443,38 +770,50 @@ def generate_graph(
         if not ann_path.is_file():
             raise FileNotFoundError(f"Annotations file not found: {ann_path}")
 
-        logger.info(f"Loading annotations from: {ann_path}")
-        with open(ann_path, "r", encoding="utf-8") as f:
-            annotationsByNct = json.load(f)
+        memNotice = format_memory_notice()
+        logger.info(f"Scanning target trial NCT IDs from: {ann_path} {memNotice}")
+        target_ncts = scan_ncts_from_annotations(ann_path, max_trials=n)
+        logger.info(f"Target trials identified: {len(target_ncts)} | {format_memory_notice()}")
 
-        target_ncts = list(annotationsByNct.keys())
-        if n is not None:
-            target_ncts = target_ncts[:n]
-        logger.info(f"Building annotated graph for {len(target_ncts)} trials...")
-
-        # Hydrate trial records
-        trial_records = extract_clinical_info(target_ncts, data_dir)
+        # Hydrate trial records without heavy text columns (detailed descriptions & criteria) to preserve memory
+        logger.info(f"Hydrating clinical records for {len(target_ncts)} trials...")
+        trial_records = extract_clinical_info(target_ncts, data_dir, include_criteria=False, include_descriptions=False)
+        logger.info(f"Hydrated clinical records. {format_memory_notice()}")
 
         # Extract conditions for target trials
+        logger.info("Extracting conditions for target trials...")
         trial_conditions, _, _ = get_trial_conditions(
             set(target_ncts), browse_file, raw_cond_file
         )
+        logger.info(f"Extracted conditions. {format_memory_notice()}")
 
-        logger.info("Assembling annotated trial-scoped NetworkX graph...")
+        clique_limit = max_clique_size if max_clique_size is not None else (
+            int(os.getenv("MAX_CLIQUE_SIZE")) if os.getenv("MAX_CLIQUE_SIZE") else None
+        )
+
+        logger.info("Assembling annotated trial-scoped NetworkX graph via streamed annotations...")
+        annotation_stream = stream_annotations_from_file(ann_path, max_trials=n)
         graph = assemble_annotated_graph(
             targetNcts=target_ncts,
             trialRecordsByNct=trial_records,
             trialConditions=trial_conditions,
-            annotationsByNct=annotationsByNct,
+            annotationsByNct=annotation_stream,
+            max_clique_size=clique_limit,
         )
 
+        # Release intermediate extraction tables to free memory
+        del trial_records
+        del trial_conditions
+        gc.collect()
+
         logger.info(
-            f"Annotated Graph Summary: Total Nodes: {graph.number_of_nodes()} | Total Edges: {graph.number_of_edges()}"
+            f"Annotated Graph Summary: Total Nodes: {graph.number_of_nodes():,} | Total Edges: {graph.number_of_edges():,} | {format_memory_notice()}"
         )
 
         if toExport:
+            logger.info("Exporting annotated graph to Parquet in streaming batches...")
             nodes_p, edges_p = export_graph_to_parquet(graph, output_dir, "aact_annotated_graph")
-            logger.info(f"Saved annotated graph Parquet tables to: {nodes_p} and {edges_p}")
+            logger.info(f"Saved annotated graph Parquet tables to: {nodes_p} and {edges_p} | {format_memory_notice()}")
 
         return graph
 
@@ -597,6 +936,13 @@ if __name__ == "__main__":
         dest="annotations_path",
         help="Path to annotations.json to build the trial-scoped annotated graph",
     )
+    parser.add_argument(
+        "--max_clique_size",
+        type=int,
+        default=None,
+        dest="max_clique_size",
+        help="Maximum clique size for cross-trial equivalence edges (prevents quadratic edge explosion on hubs)",
+    )
 
     args = parser.parse_args()
 
@@ -610,4 +956,5 @@ if __name__ == "__main__":
         toLog=args.log,
         hasResults=args.has_results,
         annotations_path=args.annotations_path,
+        max_clique_size=args.max_clique_size,
     )

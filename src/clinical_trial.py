@@ -452,6 +452,7 @@ def extract_clinical_info(
     nct_ids: str | Iterable[str],
     data_dir: Path | str,
     include_criteria: bool = True,
+    include_descriptions: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Get clinical trials into structured payloads matching ClinicalTrials.gov schema.
 
@@ -464,7 +465,8 @@ def extract_clinical_info(
         return {}
 
     trialsByNct = init_base_records(dir_path, unique_ncts)
-    get_descriptions(dir_path, unique_ncts, trialsByNct)
+    if include_descriptions:
+        get_descriptions(dir_path, unique_ncts, trialsByNct)
     get_designs(dir_path, unique_ncts, trialsByNct)
     get_eligibilities(dir_path, unique_ncts, trialsByNct, include_criteria=include_criteria)
     get_conditions(dir_path, unique_ncts, trialsByNct)

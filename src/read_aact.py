@@ -14,25 +14,68 @@ def read_aact_df(
     file_path: Path,
     ncts: Optional[str | Iterable[str]] = None,
     usecols: Optional[Sequence[str]] = None,
+    chunksize: Optional[int] = 50000,
 ) -> pd.DataFrame:
-    """Reads an AACT pipe-delimited file with pyarrow, optionally filtered by NCTs."""
+    """Reads an AACT pipe-delimited file, optionally filtered by NCTs in chunks for memory efficiency."""
     if not file_path.is_file():
         raise FileNotFoundError(f"AACT file not found: {file_path}")
 
     cols = list(set(usecols) | {"nct_id"}) if (usecols and ncts is not None) else usecols
 
-    df = pd.read_csv(
-        file_path,
-        sep="|",
-        dtype=str,
-        engine="pyarrow",
-        usecols=cols,
-    )
-
     if ncts is None:
-        return df
+        try:
+            return pd.read_csv(
+                file_path,
+                sep="|",
+                dtype=str,
+                engine="pyarrow",
+                usecols=cols,
+            )
+        except Exception:
+            return pd.read_csv(
+                file_path,
+                sep="|",
+                dtype=str,
+                engine="c",
+                usecols=cols,
+            )
 
     target_ncts = {ncts} if isinstance(ncts, str) else set(ncts)
+    if chunksize is not None and chunksize > 0:
+        chunks = []
+        try:
+            reader = pd.read_csv(
+                file_path,
+                sep="|",
+                dtype=str,
+                usecols=cols,
+                chunksize=chunksize,
+            )
+            for chunk in reader:
+                matched = chunk[chunk["nct_id"].isin(target_ncts)]
+                if not matched.empty:
+                    chunks.append(matched)
+            return pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame(columns=cols)
+        except Exception:
+            pass
+
+    try:
+        df = pd.read_csv(
+            file_path,
+            sep="|",
+            dtype=str,
+            engine="pyarrow",
+            usecols=cols,
+        )
+    except Exception:
+        df = pd.read_csv(
+            file_path,
+            sep="|",
+            dtype=str,
+            engine="c",
+            usecols=cols,
+        )
+
     return df[df["nct_id"].isin(target_ncts)]
 
 
