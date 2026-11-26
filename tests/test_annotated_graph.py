@@ -148,7 +148,7 @@ def test_assemble_annotated_graph_topology() -> None:
     assert graph.has_edge("int_NCT00000001_0", rx1)
 
     # 4. Verify weighted rxcui -> class edges
-    class1_dm = "class_NCT00000001_D003924"
+    class1_dm = "class_NCT00000001_D003924_may_treat"
     assert graph.has_node(class1_dm)
     assert graph.nodes[class1_dm]["node_type"] == "rxcui_class"
     assert graph.has_edge(rx1, class1_dm)
@@ -159,7 +159,7 @@ def test_assemble_annotated_graph_topology() -> None:
     assert edgeData1["edge_type"] == "may_treat"
     assert "may_treat (0.80)" in edgeData1["label"]
 
-    class2_acid = "class_NCT00000002_D000138"
+    class2_acid = "class_NCT00000002_D000138_ci_with"
     assert graph.has_node(class2_acid)
     edgeData2 = graph.edges[rx2, class2_acid]
     assert edgeData2["weight"] == 0.3
@@ -181,13 +181,16 @@ def test_assemble_annotated_graph_topology() -> None:
     assert graph.edges[rx1, rx2]["edge_type"] == "same_rxcui"
 
     # Same RxClass
-    class2_dm = "class_NCT00000002_D003924"
+    class2_dm = "class_NCT00000002_D003924_may_treat"
     assert graph.has_edge(class1_dm, class2_dm)
     assert graph.edges[class1_dm, class2_dm]["edge_type"] == "same_class"
 
 
-def test_generate_graph_from_annotations_file(tmp_path: Path) -> None:
-    """Tests end-to-end generate_graph loading from annotations.json."""
+def test_generate_graph_from_annotations_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests end-to-end generate_graph loading from annotations.json (AACT flat files mocked)."""
+    import generate_graph as gg
+    monkeypatch.setattr(gg, "extract_clinical_info", lambda *a, **k: {})
+    monkeypatch.setattr(gg, "get_trial_conditions", lambda *a, **k: ([], [], []))
     mockAnnotations = {
         "NCT00000001": {
             "interventions": [
@@ -215,7 +218,7 @@ def test_generate_graph_from_annotations_file(tmp_path: Path) -> None:
     with open(annFile, "w", encoding="utf-8") as f:
         json.dump(mockAnnotations, f)
 
-    graph = generate_graph(annotations_path=annFile)
+    graph = generate_graph(annotations_path=annFile, n=1)
     assert graph.number_of_nodes() >= 3
     assert graph.has_node("NCT00000001")
     assert graph.nodes["NCT00000001"]["node_type"] == "trial"
@@ -314,3 +317,57 @@ def test_batch_parquet_export_roundtrip(tmp_path: Path) -> None:
     assert reloaded.nodes["node_10"]["node_type"] == "trial"
     assert reloaded.nodes["node_10"]["score"] == 10.0
     assert reloaded.edges["node_0", "node_1"]["edge_type"] == "connected"
+
+
+def _ivn(classes):
+    return {"interventions": [{"rawName": "Metformin", "interventionType": "DRUG", "rxcui": "6809",
+                               "matchedName": "Metformin", "classes": classes}]}
+
+
+def _c(rela, score, cid="D1"):
+    return {"classType": "DISEASE", "classId": cid, "className": "Dx", "rela": rela, "score": score}
+
+
+def test_same_class_different_rela_keeps_both_edges() -> None:
+    """Regression: may_treat and may_prevent for one class used to overwrite each other."""
+    g = assemble_annotated_graph(
+        ["NCT00000001"], {}, [], {"NCT00000001": _ivn([_c("may_treat", 0.6), _c("may_prevent", 0.4)])}
+    )
+    scores = {d["rela"]: d["score"] for _, _, d in g.edges(data=True) if d.get("class_type")}
+    assert scores == {"may_treat": 0.6, "may_prevent": 0.4}
+
+
+def test_same_class_equivalence_requires_same_rela() -> None:
+    """Regression: a may_treat X trial must not link to a CI_with X trial."""
+    g = assemble_annotated_graph(
+        ["NCT00000001", "NCT00000002"], {}, [],
+        {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": _ivn([_c("CI_with", 1.0)])},
+    )
+    assert not any(d.get("edge_type") == "same_class" for _, _, d in g.edges(data=True))
+
+    g = assemble_annotated_graph(
+        ["NCT00000001", "NCT00000002"], {}, [],
+        {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": _ivn([_c("may_treat", 1.0)])},
+    )
+    assert any(d.get("edge_type") == "same_class" for _, _, d in g.edges(data=True))
+
+
+def test_unmatched_trials_excluded_by_default() -> None:
+    """Regression: trials recorded as {"interventions": []} must not enter the graph (or form condition cliques)."""
+    ncts = ["NCT00000001", "NCT00000002", "NCT00000003"]
+    ann = {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": {"interventions": []}, "NCT00000003": {"interventions": []}}
+    conds = [(n, "Diabetes") for n in ncts]
+    g = assemble_annotated_graph(ncts, {}, conds, ann)
+    assert set(n for n, d in g.nodes(data=True) if d["node_type"] == "trial") == {"NCT00000001"}
+    g = assemble_annotated_graph(ncts, {}, conds, ann, include_unannotated=True)
+    assert len([1 for _, d in g.nodes(data=True) if d["node_type"] == "trial"]) == 3
+
+
+def test_scan_annotated_ncts_counts_only_matched_trials(tmp_path: Path) -> None:
+    from generate_graph import scan_annotated_ncts
+    data = {"NCT00000001": {"interventions": []}, "NCT00000002": _ivn([_c("may_treat", 1.0)]),
+            "NCT00000003": _ivn([_c("may_treat", 1.0)]), "NCT00000004": _ivn([_c("may_treat", 1.0)])}
+    f = tmp_path / "a.json"
+    f.write_text(json.dumps(data), encoding="utf-8")
+    assert scan_annotated_ncts(f) == ["NCT00000002", "NCT00000003", "NCT00000004"]
+    assert scan_annotated_ncts(f, max_trials=2) == ["NCT00000002", "NCT00000003"]

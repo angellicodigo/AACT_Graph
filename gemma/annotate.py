@@ -110,18 +110,11 @@ def build_decision_prompt(context: str, question: str, options: Sequence[Decisio
     )
 
 
-def format_chat_prompt(tokenizer: Any, userMessage: str, assistantPrefill: str = "Answer: (") -> str:
-    messages = [
+def build_conversation(userMessage: str, assistantPrefill: str = "Answer: (") -> list[dict[str, str]]:
+    return [
         {"role": "user", "content": userMessage},
         {"role": "assistant", "content": assistantPrefill},
     ]
-    return tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        continue_final_message=True,
-        add_generation_prompt=False,
-        chat_template_kwargs={"enable_thinking": False},
-    )
 
 
 def extract_letter_prob_by_token(
@@ -130,9 +123,9 @@ def extract_letter_prob_by_token(
 ) -> Mapping[str, float]:
     probByLetter: dict[str, float] = {}
     for logprobObj in logprobByTokenId.values():
-        decodedToken = getattr(logprobObj, "decoded_token", "")
+        decodedToken = getattr(logprobObj, "decoded_token", "") or ""
         cleanedLetter = clean_token_text(decodedToken)
-        if cleanedLetter in validLetters and len(cleanedLetter) == 1:
+        if len(cleanedLetter) == 1 and cleanedLetter in validLetters:
             tokenProb = math.exp(logprobObj.logprob)
             probByLetter[cleanedLetter] = probByLetter.get(cleanedLetter, 0.0) + tokenProb
     return probByLetter
@@ -164,14 +157,12 @@ def average_option_distributions(
     }
 
 
-def evaluate_single_pass(
-    llm: Any,
-    samplingParams: Any,
-    formattedPrompt: str,
+def score_output(
+    output: Any,
     letterByOption: Mapping[str, str],
 ) -> tuple[Mapping[str, float], float]:
-    outputs = llm.generate([formattedPrompt], samplingParams, use_tqdm=False)
-    logprobByTokenId = outputs[0].outputs[0].logprobs[0]
+    """Turns one vLLM RequestOutput into (probability by option, valid-letter mass)."""
+    logprobByTokenId = output.outputs[0].logprobs[0]
     validLetters = set(letterByOption.values())
 
     rawProbByLetter = extract_letter_prob_by_token(logprobByTokenId, validLetters)
@@ -182,6 +173,68 @@ def evaluate_single_pass(
     return probByOption, validMass
 
 
+MAX_OPTIONS = 26  # one letter per option, A-Z
+DEFAULT_MAX_CANDIDATES = 5
+
+
+@dataclass(frozen=True)
+class JevRequest:
+    context: str
+    question: str
+    options: Sequence[DecisionOption]
+
+
+def decide_jev_batch(
+    llm: Any,
+    samplingParams: Any,
+    requests: Sequence[JevRequest],
+) -> list[DecisionResult]:
+    """Runs two-pass (forward + reversed option order) Jev decisions for many requests in ONE engine call."""
+    if not requests:
+        return []
+
+    conversations: list[list[dict[str, str]]] = []
+    letterMaps: list[tuple[dict[str, str], dict[str, str]]] = []
+    for req in requests:
+        if len(req.options) > MAX_OPTIONS:
+            raise ValueError(f"At most {MAX_OPTIONS} options are supported, got {len(req.options)}")
+        reversedOptions = list(reversed(req.options))
+        letterMaps.append((
+            {opt.label: chr(ord("A") + i) for i, opt in enumerate(req.options)},
+            {opt.label: chr(ord("A") + i) for i, opt in enumerate(reversedOptions)},
+        ))
+        conversations.append(build_conversation(build_decision_prompt(req.context, req.question, req.options)))
+        conversations.append(build_conversation(build_decision_prompt(req.context, req.question, reversedOptions)))
+
+    # llm.chat applies the chat template the way the OpenAI-compatible server does and honors
+    # chat_template_kwargs (enable_thinking=False); the old manual tokenizer.apply_chat_template
+    # call silently ignored it. Same approach as gemma/test_gemma_jev.py.
+    outputs = llm.chat(
+        conversations,
+        samplingParams,
+        use_tqdm=False,
+        add_generation_prompt=False,
+        continue_final_message=True,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+
+    results: list[DecisionResult] = []
+    for idx, (forwardLetters, reverseLetters) in enumerate(letterMaps):
+        forwardProb, forwardMass = score_output(outputs[2 * idx], forwardLetters)
+        reverseProb, reverseMass = score_output(outputs[2 * idx + 1], reverseLetters)
+        averaged = average_option_distributions(forwardProb, reverseProb)
+        winner = max(averaged.items(), key=lambda kv: kv[1])[0]
+        # Worse of the two passes, so one bad pass can't hide behind a good one.
+        minMass = min(forwardMass, reverseMass)
+        results.append(DecisionResult(
+            predictedOption=winner,
+            probByOption=averaged,
+            validMass=minMass,
+            isConfident=minMass >= 0.5,
+        ))
+    return results
+
+
 def decide_jev(
     llm: Any,
     samplingParams: Any,
@@ -189,40 +242,8 @@ def decide_jev(
     question: str,
     options: Sequence[DecisionOption],
 ) -> DecisionResult:
-    """Executes a two-pass order-debiased Jev decision."""
-    tokenizer = llm.get_tokenizer()
-    reversedOptions = list(reversed(options))
-
-    letterByOptionForward = {
-        opt.label: chr(ord("A") + i) for i, opt in enumerate(options)
-    }
-    letterByOptionReverse = {
-        opt.label: chr(ord("A") + i) for i, opt in enumerate(reversedOptions)
-    }
-
-    forwardPromptText = build_decision_prompt(context, question, options)
-    reversePromptText = build_decision_prompt(context, question, reversedOptions)
-
-    forwardFormattedPrompt = format_chat_prompt(tokenizer, forwardPromptText)
-    reverseFormattedPrompt = format_chat_prompt(tokenizer, reversePromptText)
-
-    forwardProbByOption, forwardMass = evaluate_single_pass(
-        llm, samplingParams, forwardFormattedPrompt, letterByOptionForward
-    )
-    reverseProbByOption, reverseMass = evaluate_single_pass(
-        llm, samplingParams, reverseFormattedPrompt, letterByOptionReverse
-    )
-
-    averagedProbByOption = average_option_distributions(forwardProbByOption, reverseProbByOption)
-    avgMass = (forwardMass + reverseMass) / 2.0
-    winningOption = max(averagedProbByOption.items(), key=lambda kv: kv[1])[0]
-
-    return DecisionResult(
-        predictedOption=winningOption,
-        probByOption=averagedProbByOption,
-        validMass=avgMass,
-        isConfident=avgMass >= 0.5,
-    )
+    """Executes a single two-pass order-debiased Jev decision."""
+    return decide_jev_batch(llm, samplingParams, [JevRequest(context, question, options)])[0]
 
 
 def format_trial_context(
@@ -248,15 +269,12 @@ def format_trial_context(
     )
 
 
-def verify_drug_candidate(
-    llm: Any,
-    samplingParams: Any,
+def build_verification_request(
     trialContext: str,
     rawIntervention: str,
     candidateName: str,
     candidateRxcui: str,
-) -> tuple[bool, float]:
-    """Asks Jev whether a candidate RxNorm concept accurately matches the intervention."""
+) -> JevRequest:
     question = (
         f'Trial Intervention: "{rawIntervention}"\n'
         f'Candidate RxNorm Concept: "{candidateName}" (RxCUI: {candidateRxcui})\n\n'
@@ -266,11 +284,81 @@ def verify_drug_candidate(
         DecisionOption("yes", "valid drug match"),
         DecisionOption("no", "not a match / wrong entity"),
     ]
+    return JevRequest(trialContext, question, options)
 
-    result = decide_jev(llm, samplingParams, trialContext, question, options)
+
+def is_valid_match(result: DecisionResult) -> tuple[bool, float]:
     probYes = result.probByOption.get("yes", 0.0)
-    isValid = (result.predictedOption == "yes") and (probYes >= 0.5)
-    return isValid, probYes
+    return (result.predictedOption == "yes") and (probYes >= 0.5), probYes
+
+
+def verify_drug_candidate(
+    llm: Any,
+    samplingParams: Any,
+    trialContext: str,
+    rawIntervention: str,
+    candidateName: str,
+    candidateRxcui: str,
+) -> tuple[bool, float]:
+    """Asks Jev whether a candidate RxNorm concept accurately matches the intervention."""
+    request = build_verification_request(trialContext, rawIntervention, candidateName, candidateRxcui)
+    return is_valid_match(decide_jev(llm, samplingParams, request.context, request.question, request.options))
+
+
+def build_class_request(
+    trialContext: str,
+    drugName: str,
+    rxcui: str,
+    classes: Sequence[Mapping[str, str]],
+) -> JevRequest:
+    options = [
+        DecisionOption(
+            label=f"C{idx}",
+            description=f"[{c['classType']}] {c['rela']} -> {c['className']}",
+        )
+        for idx, c in enumerate(classes)
+    ]
+    question = (
+        f'Drug: "{drugName}" (RxCUI: {rxcui})\n'
+        f'Which of the following biological mechanism(s), physiological effect(s), '
+        f'or disease indication(s) is this clinical trial primarily investigating or targeting?'
+    )
+    return JevRequest(trialContext, question, options)
+
+
+def finalize_class_scores(
+    classes: Sequence[Mapping[str, str]],
+    result: DecisionResult,
+) -> list[dict[str, Any]]:
+    """Turns a class-scoring DecisionResult into classes with scores summing to 1.0, sorted descending."""
+    rawScores = [result.probByOption.get(f"C{idx}", 0.0) for idx in range(len(classes))]
+    totalScore = sum(rawScores)
+    if totalScore <= 0.0:
+        normalizedScores = [round(1.0 / len(classes), 4)] * len(classes)
+    else:
+        normalizedScores = [round(s / totalScore, 4) for s in rawScores]
+
+    # Put the rounding residue on the largest score so it can never go negative.
+    residue = round(1.0 - sum(normalizedScores), 4)
+    topIdx = max(range(len(normalizedScores)), key=lambda i: normalizedScores[i])
+    normalizedScores[topIdx] = round(normalizedScores[topIdx] + residue, 4)
+
+    scored = [
+        {**dict(c), "score": s}
+        for c, s in zip(classes, normalizedScores)
+        if s > 0.0
+    ]
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    return scored
+
+
+def trivial_class_scores(classes: Sequence[Mapping[str, str]]) -> Optional[list[dict[str, Any]]]:
+    """Scores that need no LLM call: no classes, or exactly one class (all probability mass)."""
+    if not classes:
+        return []
+    if len(classes) == 1:
+        return [{**dict(classes[0]), "score": 1.0}]
+    return None
 
 
 def score_rxclasses_with_jev(
@@ -282,57 +370,111 @@ def score_rxclasses_with_jev(
     classes: Sequence[Mapping[str, str]],
 ) -> list[dict[str, Any]]:
     """Evaluates MED-RT classes with Jev, returning normalized probabilities summing to 1.0."""
-    if not classes:
+    trivial = trivial_class_scores(classes)
+    if trivial is not None:
+        return trivial
+    request = build_class_request(trialContext, drugName, rxcui, classes)
+    return finalize_class_scores(classes, decide_jev(llm, samplingParams, request.context, request.question, request.options))
+
+
+def get_candidates(rawName: str, maxEntries: int, maxCandidates: int) -> list[Mapping[str, Any]]:
+    """Top RxNav candidates for an intervention (best RxNav score first, unique RxCUIs)."""
+    matchResult = getApproximateMatch(rawName, maxEntries=maxEntries)
+    if not matchResult or not matchResult.get("candidates"):
         return []
-
-    # If only 1 class exists, probability mass is 1.0
-    if len(classes) == 1:
-        single = dict(classes[0])
-        single["score"] = 1.0
-        return [single]
-
-    # Jev multiple choice supports up to 10 options cleanly
-    candidateClasses = list(classes)[:10]
-    options = [
-        DecisionOption(
-            label=f"C{idx}",
-            description=f"[{c['classType']}] {c['rela']} -> {c['className']}",
-        )
-        for idx, c in enumerate(candidateClasses)
-    ]
-
-    question = (
-        f'Drug: "{drugName}" (RxCUI: {rxcui})\n'
-        f'Which of the following biological mechanism(s), physiological effect(s), '
-        f'or disease indication(s) is this clinical trial primarily investigating or targeting?'
+    ranked = sorted(
+        matchResult["candidates"],
+        key=lambda c: float(c.get("score") or 0.0),
+        reverse=True,
     )
+    candidates: list[Mapping[str, Any]] = []
+    seen: set[str] = set()
+    for cand in ranked:
+        rxcui = str(cand.get("rxcui") or "")
+        if not rxcui or not cand.get("name") or rxcui in seen:
+            continue
+        seen.add(rxcui)
+        candidates.append(cand)
+        if len(candidates) >= maxCandidates:
+            break
+    return candidates
 
-    result = decide_jev(llm, samplingParams, trialContext, question, options)
 
-    # Attach calibrated probabilities
-    rawScores = [result.probByOption.get(f"C{idx}", 0.0) for idx in range(len(candidateClasses))]
-    totalScore = sum(rawScores)
-    if totalScore <= 0.0:
-        evenScore = round(1.0 / len(candidateClasses), 4)
-        normalizedScores = [evenScore] * len(candidateClasses)
-    else:
-        normalizedScores = [round(s / totalScore, 4) for s in rawScores]
+def resolve_trial_interventions(
+    llm: Any,
+    samplingParams: Any,
+    trialContext: str,
+    drugs: Sequence[tuple[str, str]],
+    maxEntries: int,
+    maxCandidates: int = DEFAULT_MAX_CANDIDATES,
+    classCache: Optional[dict[str, list[dict[str, str]]]] = None,
+) -> list[dict[str, Any]]:
+    """Resolves all of a trial's interventions with two batched engine calls.
 
-    # Ensure exact sum to 1.0
-    diff = round(1.0 - sum(normalizedScores), 4)
-    if normalizedScores:
-        normalizedScores[0] = round(normalizedScores[0] + diff, 4)
+    Call 1 verifies every (intervention, candidate RxCUI) pair at once; call 2 scores the RxClasses
+    of every verified drug at once. (Class scoring needs the verified RxCUI, so it can't be merged
+    into call 1.) Both calls share the trial context, so prefix caching applies.
+    """
+    classCache = classCache if classCache is not None else {}
+    uniqueDrugs = list(dict.fromkeys(drugs))
 
-    scoredClasses: list[dict[str, Any]] = []
-    for clsDict, score in zip(candidateClasses, normalizedScores):
-        if score > 0.0:
-            entry = dict(clsDict)
-            entry["score"] = score
-            scoredClasses.append(entry)
+    # --- Call 1: verify candidates --------------------------------------------------------
+    verifyKeys: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
+    verifyRequests: list[JevRequest] = []
+    for drug in uniqueDrugs:
+        for cand in get_candidates(drug[0], maxEntries, maxCandidates):
+            verifyKeys.append((drug, cand))
+            verifyRequests.append(
+                build_verification_request(trialContext, drug[0], str(cand["name"]), str(cand["rxcui"]))
+            )
 
-    # Sort descending by score
-    scoredClasses.sort(key=lambda x: x["score"], reverse=True)
-    return scoredClasses
+    matchedByDrug: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for (drug, cand), result in zip(verifyKeys, decide_jev_batch(llm, samplingParams, verifyRequests)):
+        if drug in matchedByDrug:
+            continue  # candidates are in best-RxNav-score-first order; first valid one wins
+        if is_valid_match(result)[0]:
+            matchedByDrug[drug] = cand
+
+    # --- Call 2: score RxClasses of verified drugs -----------------------------------------
+    classesByDrug: dict[tuple[str, str], list[dict[str, str]]] = {}
+    scoresByDrug: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    classRequests: list[JevRequest] = []
+    classRequestDrugs: list[tuple[str, str]] = []
+    for drug, cand in matchedByDrug.items():
+        rxcui = str(cand["rxcui"])
+        if rxcui not in classCache:
+            classCache[rxcui] = getRxClassesByRxcui(rxcui, relaSource="MEDRT")
+        classes = classCache[rxcui]
+        if len(classes) > MAX_OPTIONS:
+            # One answer letter per class; beyond A-Z the remainder can't be scored in a single call.
+            print(f"Warning: RxCUI {rxcui} has {len(classes)} classes; scoring only the first {MAX_OPTIONS}.")
+            classes = classes[:MAX_OPTIONS]
+        classesByDrug[drug] = classes
+        trivial = trivial_class_scores(classes)
+        if trivial is not None:
+            scoresByDrug[drug] = trivial
+        else:
+            classRequests.append(build_class_request(trialContext, str(cand["name"]), rxcui, classes))
+            classRequestDrugs.append(drug)
+
+    for drug, result in zip(classRequestDrugs, decide_jev_batch(llm, samplingParams, classRequests)):
+        scoresByDrug[drug] = finalize_class_scores(classesByDrug[drug], result)
+
+    resolutions: list[dict[str, Any]] = []
+    for drug in uniqueDrugs:
+        cand = matchedByDrug.get(drug)
+        if cand is None:
+            continue
+        rawName, itype = drug
+        resolutions.append({
+            "rawName": rawName,
+            "interventionType": itype,
+            "rxcui": str(cand["rxcui"]),
+            "matchedName": str(cand.get("name") or rawName),
+            "score": str(cand.get("score") or "0"),
+            "classes": scoresByDrug.get(drug, []),
+        })
+    return resolutions
 
 
 def resolve_single_intervention(
@@ -342,65 +484,13 @@ def resolve_single_intervention(
     rawName: str,
     itype: str,
     maxEntries: int,
+    maxCandidates: int = DEFAULT_MAX_CANDIDATES,
 ) -> Optional[dict[str, Any]]:
-    """Resolves a raw intervention string to verified RxCUI and scored RxClasses."""
-    matchResult = getApproximateMatch(rawName, maxEntries=maxEntries)
-    if not matchResult or not matchResult.get("candidates"):
-        return None
-
-    candidates = matchResult["candidates"]
-    # Sort candidates by RxNav score descending
-    sortedCandidates = sorted(
-        candidates,
-        key=lambda c: float(c.get("score") or 0.0),
-        reverse=True,
+    """Resolves one raw intervention string to a verified RxCUI and scored RxClasses."""
+    resolved = resolve_trial_interventions(
+        llm, samplingParams, trialContext, [(rawName, itype)], maxEntries, maxCandidates
     )
-
-    matchedCandidate: Optional[Mapping[str, Any]] = None
-    for cand in sortedCandidates:
-        candRxcui = cand.get("rxcui")
-        candName = cand.get("name")
-        if not candRxcui or not candName:
-            continue
-
-        isValid, _ = verify_drug_candidate(
-            llm=llm,
-            samplingParams=samplingParams,
-            trialContext=trialContext,
-            rawIntervention=rawName,
-            candidateName=candName,
-            candidateRxcui=candRxcui,
-        )
-        if isValid:
-            matchedCandidate = cand
-            break
-
-    if not matchedCandidate:
-        return None
-
-    rxcui = str(matchedCandidate["rxcui"])
-    canonicalName = str(matchedCandidate.get("name") or rawName)
-    rxnavScore = str(matchedCandidate.get("score") or "0")
-
-    # Fetch classes from MED-RT (DISEASE, MOA, PE)
-    rawClasses = getRxClassesByRxcui(rxcui, relaSource="MEDRT")
-    scoredClasses = score_rxclasses_with_jev(
-        llm=llm,
-        samplingParams=samplingParams,
-        trialContext=trialContext,
-        drugName=canonicalName,
-        rxcui=rxcui,
-        classes=rawClasses,
-    )
-
-    return {
-        "rawName": rawName,
-        "interventionType": itype,
-        "rxcui": rxcui,
-        "matchedName": canonicalName,
-        "score": rxnavScore,
-        "classes": scoredClasses,
-    }
+    return resolved[0] if resolved else None
 
 
 def save_checkpoint(
@@ -443,6 +533,7 @@ def annotate_trials(
     checkpoint_interval: int = 10,
     llm: Optional[Any] = None,
     samplingParams: Optional[Any] = None,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
 ) -> dict[str, Any]:
     """Runs Jev drug resolution and RxClass scoring across clinical trials."""
     dataDir = resolve_data_directory()
@@ -504,6 +595,7 @@ def annotate_trials(
     # 5. Process trials with Jev
     totalTrials = len(selectedNcts)
     processedSinceCheckpoint = 0
+    classCache: dict[str, list[dict[str, str]]] = {}
     print(f"Starting trial annotation loop ({totalTrials} trials to evaluate)...", flush=True)
 
     for idx, nct in enumerate(selectedNcts, start=1):
@@ -514,18 +606,15 @@ def annotate_trials(
         trialContext = format_trial_context(nct, trialRecord)
         drugs = drugsByNct.get(nct, [])
 
-        matchedInterventions: list[dict[str, Any]] = []
-        for rawName, itype in drugs:
-            resolution = resolve_single_intervention(
-                llm=llm,
-                samplingParams=samplingParams,
-                trialContext=trialContext,
-                rawName=rawName,
-                itype=itype,
-                maxEntries=max_entries,
-            )
-            if resolution:
-                matchedInterventions.append(resolution)
+        matchedInterventions = resolve_trial_interventions(
+            llm=llm,
+            samplingParams=samplingParams,
+            trialContext=trialContext,
+            drugs=drugs,
+            maxEntries=max_entries,
+            maxCandidates=max_candidates,
+            classCache=classCache,
+        )
 
         # Record trial so checkpoint and resumption skip already processed trials
         annotationsByNct[nct] = {
@@ -561,6 +650,7 @@ def main() -> None:
     parser.add_argument("--statuses", nargs="+", default=["COMPLETED"], help="Allowed overall statuses")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
     parser.add_argument("--max_entries", type=int, default=100, help="Max RxNav approximateTerm entries (1-100)")
+    parser.add_argument("--max_candidates", type=int, default=DEFAULT_MAX_CANDIDATES, help="RxNav candidates verified per intervention")
     parser.add_argument("--has_results", action="store_true", help="Only trials with posted summary results")
     parser.add_argument("--output", type=str, default="annotations.json", help="Output JSON path")
     parser.add_argument("--checkpoint_interval", type=int, default=10, help="Save interval in trials")
@@ -574,6 +664,7 @@ def main() -> None:
         random_seed=args.seed,
         max_entries=args.max_entries,
         hasResults=args.has_results,
+        max_candidates=args.max_candidates,
         output_path=args.output,
         checkpoint_interval=args.checkpoint_interval,
     )

@@ -203,6 +203,20 @@ def scan_ncts_from_annotations(
     return ncts
 
 
+def scan_annotated_ncts(
+    file_path: Path | str,
+    max_trials: Optional[int] = None,
+) -> list[str]:
+    """NCT IDs of trials that have at least one matched intervention (max_trials counts only these)."""
+    ncts: list[str] = []
+    for nct, data in stream_annotations_from_file(file_path):
+        if data.get("interventions"):
+            ncts.append(nct)
+            if max_trials is not None and len(ncts) >= max_trials:
+                break
+    return ncts
+
+
 def export_nodes_to_parquet(graph: nx.Graph, nodes_path: Path, batch_size: int = 100000) -> None:
     """Exports graph nodes to Parquet in bounded-memory batches."""
     batch_records: list[dict[str, Any]] = []
@@ -584,7 +598,10 @@ def attach_intervention_hierarchy_for_trial(
             if not classId:
                 continue
 
-            classNodeId = f"class_{nct}_{classId}"
+            # One node per (classId, rela): the same class can relate to a drug in several ways
+            # (e.g. may_treat AND may_prevent) and an nx.Graph edge can only hold one of them.
+            relaKey = rela.lower()
+            classNodeId = f"class_{nct}_{classId}_{relaKey}"
             if not graph.has_node(classNodeId):
                 graph.add_node(
                     classNodeId,
@@ -593,9 +610,11 @@ def attach_intervention_hierarchy_for_trial(
                     class_id=classId,
                     class_name=className,
                     class_type=classType,
+                    rela=rela,
                     nct_id=nct,
                 )
-            classNodesByKey.setdefault(classId, []).append(classNodeId)
+            # Equivalence key includes rela so "may_treat X" never links to "CI_with X".
+            classNodesByKey.setdefault(f"{classId}|{relaKey}", []).append(classNodeId)
 
             graph.add_edge(
                 rxNodeId,
@@ -615,8 +634,13 @@ def assemble_annotated_graph(
     trialConditions: Sequence[tuple[str, str]],
     annotationsByNct: Mapping[str, Mapping[str, Any]] | Iterable[tuple[str, Mapping[str, Any]]],
     max_clique_size: Optional[int] = None,
+    include_unannotated: bool = False,
 ) -> nx.Graph:
-    """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges."""
+    """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges.
+
+    Trials with no matched drug (annotations record them as {"interventions": []}) are left out
+    unless include_unannotated is True; otherwise they enter the graph with only condition nodes.
+    """
     graph = nx.Graph()
 
     condNodesByKey: dict[str, list[str]] = {}
@@ -639,6 +663,8 @@ def assemble_annotated_graph(
     for nct, annotationData in annotationItems:
         if targetNctSet is not None and nct not in targetNctSet:
             continue
+        if not include_unannotated and not annotationData.get("interventions"):
+            continue
 
         attach_trial_node(graph, nct, trialRecordsByNct)
         trialConditionsList = conditionsByNct.get(nct, [])
@@ -655,8 +681,8 @@ def assemble_annotated_graph(
         )
         processedNcts.add(nct)
 
-    # Ensure all targetNcts exist in the graph even if they had no intervention annotations
-    for nct in targetNcts:
+    # Optionally keep targetNcts that had no intervention annotations
+    for nct in (targetNcts if include_unannotated else []):
         if nct not in processedNcts:
             attach_trial_node(graph, nct, trialRecordsByNct)
             trialConditionsList = conditionsByNct.get(nct, [])
@@ -772,7 +798,7 @@ def generate_graph(
 
         memNotice = format_memory_notice()
         logger.info(f"Scanning target trial NCT IDs from: {ann_path} {memNotice}")
-        target_ncts = scan_ncts_from_annotations(ann_path, max_trials=n)
+        target_ncts = scan_annotated_ncts(ann_path, max_trials=n)
         logger.info(f"Target trials identified: {len(target_ncts)} | {format_memory_notice()}")
 
         # Hydrate trial records without heavy text columns (detailed descriptions & criteria) to preserve memory
