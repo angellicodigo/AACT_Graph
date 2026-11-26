@@ -6,727 +6,492 @@ app = marimo.App(width="medium")
 
 @app.cell
 def _():
-    from collections import Counter
-    from pathlib import Path
     import os
+    from pathlib import Path
     import marimo as mo
-    import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    import networkx as nx
+    import numpy as np
     import pandas as pd
+    import pyarrow.parquet as pq
     from dotenv import find_dotenv, load_dotenv
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
 
     load_dotenv(find_dotenv(usecwd=True))
-    return Counter, Path, find_dotenv, load_dotenv, matplotlib, mo, nx, os, pd, plt
+    return (
+        Path,
+        connected_components,
+        coo_matrix,
+        mo,
+        np,
+        os,
+        pd,
+        plt,
+        pq,
+    )
 
 
 @app.cell
-def _(Path, nx, os, pd):
-    data_path = Path("..") / os.getenv("GRAPH_OUTPUT_PATH")
-    nodes_parquet = data_path / "aact_annotated_graph_nodes.parquet"
-    edges_parquet = data_path / "aact_annotated_graph_edges.parquet"
+def _(Path, os, pd, pq):
+    # Parquet pair written by generate_graph.py: "<BASE_NAME>_nodes.parquet" / "<BASE_NAME>_edges.parquet"
+    #   annotated graph (--annotations): aact_annotated_graph    plain tripartite graph: aact_graph
+    BASE_NAME = "aact_annotated_graph"
 
-    df_nodes = pd.read_parquet(nodes_parquet)
+    _repo_root = Path(__file__).resolve().parent.parent
+    _out = os.getenv("GRAPH_OUTPUT_PATH", "").strip()
+    data_path = Path(_out).expanduser() if _out else Path("data/processed")
+    if not data_path.is_absolute():
+        data_path = _repo_root / data_path
+
+    nodes_parquet = data_path / f"{BASE_NAME}_nodes.parquet"
+    edges_parquet = data_path / f"{BASE_NAME}_edges.parquet"
+
+    # Trial nodes carry large nested clinical records; load only the flat columns the analysis needs.
+    _node_cols = [
+        "node_id", "node_type", "label", "nct_id", "rxcui", "name", "raw_name",
+        "intervention_type", "class_id", "class_name", "class_type", "rela",
+    ]
+    _available = set(pq.read_schema(nodes_parquet).names)
+    df_nodes = pd.read_parquet(nodes_parquet, columns=[c for c in _node_cols if c in _available])
     df_edges = pd.read_parquet(edges_parquet)
-    graph = nx.Graph()
-    for row in df_nodes.to_dict(orient="records"):
-        nid = row.pop("node_id")
-        attrs = {k: v for k, v in row.items() if pd.notna(v)}
-        graph.add_node(nid, **attrs)
-    for row in df_edges.to_dict(orient="records"):
-        src = row.pop("source")
-        tgt = row.pop("target")
-        attrs = {k: v for k, v in row.items() if pd.notna(v)}
-        graph.add_edge(src, tgt, **attrs)
 
-    return data_path, edges_parquet, graph, nodes_parquet
+    for _col in ("edge_type", "class_type", "rela", "score", "weight"):
+        if _col not in df_edges.columns:
+            df_edges[_col] = pd.NA
+
+    pd.DataFrame(
+        [
+            {"file": nodes_parquet.name, "rows": len(df_nodes), "columns": ", ".join(df_nodes.columns)},
+            {"file": edges_parquet.name, "rows": len(df_edges), "columns": ", ".join(df_edges.columns)},
+        ]
+    )
+    return BASE_NAME, data_path, df_edges, df_nodes, edges_parquet, nodes_parquet
 
 
 @app.cell
-def _(graph, mo):
-    mo.md(
-        """
-# Question 1: What is the macro-level composition of entities and relationships, and does the graph strictly adhere to the expected tripartite schema?
+def _(df_edges, df_nodes, pd):
+    # Tag every edge endpoint with its node type; check referential integrity
+    node_type_of = df_nodes.drop_duplicates("node_id").set_index("node_id")["node_type"]
+    df_edges["source_type"] = df_edges["source"].map(node_type_of)
+    df_edges["target_type"] = df_edges["target"].map(node_type_of)
 
-### Investigation & Methodology
-A valid clinical trial knowledge graph must partition entities into well-defined ontological types: `trial`, `condition`, `intervention`, and standardized `rxcui`. Furthermore, edges must only exist across compatible entity boundaries (e.g., `trial -> condition`, `trial -> intervention`, `intervention -> rxcui`). Any unauthorized edges (e.g., direct `condition -> rxcui` or self-loops) would indicate parsing corruption or schema drift.
+    duplicate_node_ids = int(df_nodes["node_id"].duplicated().sum())
+    self_loops = int((df_edges["source"] == df_edges["target"]).sum())
+    dangling_edges = int(df_edges["source_type"].isna().sum() + df_edges["target_type"].isna().sum())
 
-The code below tallies all node types and edge endpoint pairs, verifies the absence of self-loops, and plots the macro-level distribution.
-        """
+    df_node_types = (
+        df_nodes["node_type"].value_counts(dropna=False).rename_axis("node_type").reset_index(name="count")
     )
-    return
+    df_node_types["percent"] = (df_node_types["count"] / len(df_nodes) * 100).round(2)
 
+    _a = df_edges[["source_type", "target_type"]].fillna("MISSING").astype(str)
+    df_edges["endpoint_pair"] = [
+        f"{s} - {t}" if s <= t else f"{t} - {s}" for s, t in zip(_a["source_type"], _a["target_type"])
+    ]
+    df_endpoint_pairs = df_edges["endpoint_pair"].value_counts().rename_axis("endpoint_pair").reset_index(name="count")
+    df_endpoint_pairs["percent"] = (df_endpoint_pairs["count"] / len(df_edges) * 100).round(2)
 
-@app.cell
-def _(Counter, graph, mo, pd, plt):
-    node_type_counts = Counter(data.get("node_type", "unknown") for _, data in graph.nodes(data=True))
-    edge_endpoint_counts = Counter(
-        (graph.nodes[u].get("node_type", "unknown"), graph.nodes[v].get("node_type", "unknown"))
-        for u, v in graph.edges()
+    df_edge_types = (
+        df_edges["edge_type"].fillna("(none)").value_counts().rename_axis("edge_type").reset_index(name="count")
     )
-    self_loops_count = sum(1 for u, v in graph.edges() if u == v)
+    df_edge_types["percent"] = (df_edge_types["count"] / len(df_edges) * 100).round(2)
 
-    df_node_types = pd.DataFrame(
-        [{"Node Type": k, "Count": v, "Percentage": f"{(v / graph.number_of_nodes()) * 100:.2f}%"}
-         for k, v in node_type_counts.most_common()]
+    print(
+        f"nodes={len(df_nodes):,}  edges={len(df_edges):,}  duplicate node ids={duplicate_node_ids}  "
+        f"self-loops={self_loops}  edge endpoints missing from nodes={dangling_edges}"
     )
-
-    df_edge_endpoints = pd.DataFrame(
-        [{"Source Type": k[0], "Target Type": k[1], "Edge Count": v, "Percentage": f"{(v / graph.number_of_edges()) * 100:.2f}%"}
-         for k, v in edge_endpoint_counts.most_common()]
-    )
-
-    fig_q1, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.2))
-    ax1.bar(df_node_types["Node Type"], [int(c) for c in df_node_types["Count"]], color="#3b82f6", edgecolor="#1d4ed8")
-    ax1.set_title("Node Population by Ontological Type", fontsize=11, fontweight="bold")
-    ax1.set_ylabel("Entity Count")
-    ax1.grid(axis="y", linestyle="--", alpha=0.5)
-
-    edge_labels = [f"{k[0]} ↔ {k[1]}" for k, _ in edge_endpoint_counts.most_common()]
-    ax2.barh(edge_labels[::-1], [v for _, v in edge_endpoint_counts.most_common()][::-1], color="#10b981", edgecolor="#047857")
-    ax2.set_title("Edge Populations by Connected Entity Types", fontsize=11, fontweight="bold")
-    ax2.set_xlabel("Edge Count")
-    ax2.grid(axis="x", linestyle="--", alpha=0.5)
-    plt.tight_layout()
-
-    q1_view = mo.vstack([
-        mo.md(f"**Structural Sanity Check:** Self-loops detected: `{self_loops_count}` (Expected: 0)"),
-        mo.as_html(fig_q1),
-        mo.hstack([
-            mo.vstack([mo.md("#### Node Breakdown"), mo.ui.table(df_node_types)]),
-            mo.vstack([mo.md("#### Edge Breakdown"), mo.ui.table(df_edge_endpoints)]),
-        ], justify="space-around"),
-    ])
     return (
-        ax1,
-        ax2,
-        df_edge_endpoints,
+        dangling_edges,
+        df_edge_types,
+        df_endpoint_pairs,
         df_node_types,
-        edge_endpoint_counts,
-        edge_labels,
-        fig_q1,
-        node_type_counts,
-        q1_view,
-        self_loops_count,
+        duplicate_node_ids,
+        node_type_of,
+        self_loops,
     )
 
 
 @app.cell
-def _(q1_view):
-    q1_view
-    return
-
-
-@app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 2: Are there disconnected or orphan nodes, and how severe is graph fragmentation across connected components?
-
-### Investigation & Methodology
-In a knowledge graph constructed from clinical trials, disconnected nodes (degree = 0) represent dead weight where entity extraction succeeded but graph linkage failed. Furthermore, clinical trials often link through shared conditions or drugs into a single Giant Connected Component (GCC).
-
-The code below measures the exact number of isolated nodes, identifies all connected components, inspects the size of the GCC versus isolated subclusters, and investigates what clinical entities dominate the disconnected subgraphs.
-        """
-    )
-    return
-
-
-@app.cell
-def _(graph, mo, nx, pd, plt):
-    num_isolated = len(list(nx.isolates(graph)))
-    all_components = sorted(nx.connected_components(graph), key=len, reverse=True)
-    total_components = len(all_components)
-    giant_comp_size = len(all_components[0]) if all_components else 0
-    giant_comp_pct = (giant_comp_size / graph.number_of_nodes()) * 100 if graph.number_of_nodes() > 0 else 0
-
-    component_summary = []
-    for idx, comp in enumerate(all_components[:10], start=1):
-        subg = graph.subgraph(comp)
-        type_tallies = pd.Series([subg.nodes[n].get("node_type", "unknown") for n in comp]).value_counts().to_dict()
-        sample_entities = [str(subg.nodes[n].get("label", n)) for n in list(comp)[:3]]
-        component_summary.append({
-            "Rank": idx,
-            "Node Count": len(comp),
-            "Edge Count": subg.number_of_edges(),
-            "Entity Distribution": str(type_tallies),
-            "Sample Entities": ", ".join(sample_entities),
-        })
-    df_components = pd.DataFrame(component_summary)
-
-    comp_sizes = [len(c) for c in all_components[1:51]]
-    fig_q2, ax_q2 = plt.subplots(figsize=(10, 3.8))
-    ax_q2.plot(range(2, len(comp_sizes) + 2), comp_sizes, marker="o", color="#8b5cf6", linewidth=1.5, markersize=4)
-    ax_q2.set_title("Size of Smaller Connected Components (Ranks 2 to 50)", fontsize=11, fontweight="bold")
-    ax_q2.set_xlabel("Component Rank")
-    ax_q2.set_ylabel("Number of Nodes")
-    ax_q2.grid(True, linestyle="--", alpha=0.5)
+def _(df_node_types, plt):
+    _fig, _ax = plt.subplots(figsize=(7, 3.5))
+    _ax.bar(df_node_types["node_type"].astype(str), df_node_types["count"])
+    _ax.set_title("Nodes by type")
+    _ax.set_ylabel("count")
+    _ax.grid(axis="y", linestyle="--", alpha=0.5)
     plt.tight_layout()
+    _ax
+    return
 
-    q2_view = mo.vstack([
-        mo.md(
-            f"""
-- **Isolated Nodes (Degree 0):** `{num_isolated}`  
-- **Total Connected Components:** `{total_components:,}`  
-- **Giant Connected Component (GCC):** `{giant_comp_size:,}` nodes (**{giant_comp_pct:.2f}%** of entire graph)  
-- **Isolated Clusters:** `{total_components - 1:,}` small isolated clinical islands
-            """
-        ),
-        mo.as_html(fig_q2),
-        mo.md("#### Top Connected Components Detailed Profile"),
-        mo.ui.table(df_components),
-    ])
+
+@app.cell
+def _(df_edge_types):
+    # Edge composition. same_* rows are the cross-trial equivalence edges; these dominate graph size.
+    df_edge_types
+    return
+
+
+@app.cell
+def _(df_endpoint_pairs):
+    df_endpoint_pairs
+    return
+
+
+@app.cell
+def _(df_edges, df_nodes, np, pd):
+    # Degree per node (undirected), indexed by node_id
+    _ends = np.concatenate([df_edges["source"].to_numpy(), df_edges["target"].to_numpy()])
+    degree = pd.Series(_ends).value_counts().reindex(df_nodes["node_id"]).fillna(0).astype(int)
+    degree.describe()
+    return (degree,)
+
+
+@app.cell
+def _(connected_components, coo_matrix, degree, df_edges, df_nodes, np, pd):
+    # Connected components / isolates (sparse, no NetworkX graph needed)
+    _idx = pd.Index(df_nodes["node_id"])
+    _s = _idx.get_indexer(df_edges["source"])
+    _t = _idx.get_indexer(df_edges["target"])
+    _ok = (_s >= 0) & (_t >= 0)
+    _n = len(_idx)
+    _adj = coo_matrix((np.ones(_ok.sum()), (_s[_ok], _t[_ok])), shape=(_n, _n))
+    n_components, _labels = connected_components(_adj, directed=False)
+
+    component_of = pd.Series(_labels, index=df_nodes["node_id"].to_numpy(), name="component")
+    component_sizes = component_of.value_counts()
+    isolated_nodes = int((degree == 0).sum())
+    giant_component_pct = float(component_sizes.iloc[0] / _n * 100) if _n else 0.0
+
+    _top = component_sizes.head(10).index
+    _tmp = df_nodes.assign(component=_labels)
+    df_components = (
+        _tmp[_tmp["component"].isin(_top)]
+        .groupby("component")["node_type"]
+        .agg(nodes="size", node_types=lambda s: s.value_counts().to_dict())
+        .sort_values("nodes", ascending=False)
+        .reset_index(drop=True)
+    )
+    print(
+        f"components={n_components:,}  isolated nodes={isolated_nodes:,}  "
+        f"giant component={component_sizes.iloc[0]:,} nodes ({giant_component_pct:.2f}%)"
+    )
+    df_components
     return (
-        all_components,
-        ax_q2,
-        comp_sizes,
-        component_summary,
+        component_of,
+        component_sizes,
         df_components,
-        fig_q2,
-        giant_comp_pct,
-        giant_comp_size,
-        num_isolated,
-        q2_view,
-        total_components,
+        giant_component_pct,
+        isolated_nodes,
+        n_components,
     )
 
 
 @app.cell
-def _(q2_view):
-    q2_view
-    return
-
-
-@app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 3: How complete is trial connectivity, and what fraction of trials lack interventions or conditions?
-
-### Investigation & Methodology
-A valid clinical trial should ideally link to both a disease target (condition) and a therapeutic strategy (intervention). If a trial has zero condition edges or zero intervention edges, downstream predictive tasks (e.g., drug repurposing or trial outcome prediction) lose critical context.
-
-The code below audits all `trial` nodes to calculate the rate of trials missing condition edges, intervention edges, or both, visualizing this completeness breakdown.
-        """
-    )
-    return
-
-
-@app.cell
-def _(graph, mo, pd, plt):
-    trial_nodes = [n for n, d in graph.nodes(data=True) if d.get("node_type") == "trial"]
-    total_trials = len(trial_nodes)
-
-    trials_with_both = 0
-    trials_cond_only = 0
-    trials_int_only = 0
-    trials_neither = 0
-
-    for t in trial_nodes:
-        has_cond = any(graph.nodes[nbr].get("node_type") == "condition" for nbr in graph.neighbors(t))
-        has_int = any(graph.nodes[nbr].get("node_type") == "intervention" for nbr in graph.neighbors(t))
-        if has_cond and has_int:
-            trials_with_both += 1
-        elif has_cond:
-            trials_cond_only += 1
-        elif has_int:
-            trials_int_only += 1
-        else:
-            trials_neither += 1
-
-    df_trial_completeness = pd.DataFrame([
-        {"Category": "Condition & Intervention (Complete)", "Trial Count": trials_with_both, "Percentage": f"{(trials_with_both / total_trials) * 100:.2f}%"},
-        {"Category": "Condition Only (Missing Intervention)", "Trial Count": trials_cond_only, "Percentage": f"{(trials_cond_only / total_trials) * 100:.2f}%"},
-        {"Category": "Intervention Only (Missing Condition)", "Trial Count": trials_int_only, "Percentage": f"{(trials_int_only / total_trials) * 100:.2f}%"},
-        {"Category": "Neither (Unlinked Trial)", "Trial Count": trials_neither, "Percentage": f"{(trials_neither / total_trials) * 100:.2f}%"},
-    ])
-
-    fig_q3, ax_q3 = plt.subplots(figsize=(8, 4))
-    colors_q3 = ["#10b981", "#f59e0b", "#3b82f6", "#ef4444"]
-    ax_q3.pie(
-        [trials_with_both, trials_cond_only, trials_int_only, trials_neither],
-        labels=["Complete", "Missing Intervention", "Missing Condition", "Neither"],
-        autopct="%1.1f%%",
-        startangle=140,
-        colors=colors_q3,
-        textprops={"fontsize": 9},
-    )
-    ax_q3.set_title("Clinical Trial Multimodal Linkage Completeness", fontsize=11, fontweight="bold")
+def _(component_sizes, plt):
+    _sizes = component_sizes.iloc[1:51].to_numpy()
+    _fig, _ax = plt.subplots(figsize=(8, 3.2))
+    _ax.plot(range(2, len(_sizes) + 2), _sizes, marker="o", markersize=3)
+    _ax.set_title("Size of components ranked 2-50")
+    _ax.set_xlabel("component rank")
+    _ax.set_ylabel("nodes")
+    _ax.grid(True, linestyle="--", alpha=0.5)
     plt.tight_layout()
+    _ax
+    return
 
-    q3_view = mo.vstack([
-        mo.as_html(fig_q3),
-        mo.ui.table(df_trial_completeness),
-    ])
+
+@app.cell
+def _(df_edges, pd):
+    # Oriented edge tables (parquet stores undirected edges in arbitrary source/target order)
+    def oriented(a_type: str, b_type: str, edge_type=None) -> pd.DataFrame:
+        """(a, b) endpoint pairs between node types a_type and b_type, regardless of stored direction."""
+        _e = df_edges if edge_type is None else df_edges[df_edges["edge_type"] == edge_type]
+        _fwd = _e[(_e["source_type"] == a_type) & (_e["target_type"] == b_type)][["source", "target"]]
+        _rev = _e[(_e["source_type"] == b_type) & (_e["target_type"] == a_type)][["target", "source"]]
+        _rev.columns = ["source", "target"]
+        return pd.concat([_fwd, _rev], ignore_index=True).rename(columns={"source": a_type, "target": b_type})
+
+    trial_condition = oriented("trial", "condition")
+    trial_intervention = oriented("trial", "intervention")
+    intervention_rxcui = oriented("intervention", "rxcui")
+    rxcui_class = oriented("rxcui", "rxcui_class")
+    trial_rxcui_direct = oriented("trial", "rxcui")  # plain (unannotated) graph links trials straight to RxCUIs
     return (
-        colors_q3,
+        intervention_rxcui,
+        oriented,
+        rxcui_class,
+        trial_condition,
+        trial_intervention,
+        trial_rxcui_direct,
+    )
+
+
+@app.cell
+def _(df_nodes, pd, trial_condition, trial_intervention, trial_rxcui_direct):
+    # Trial completeness: which trials have a condition and a drug link
+    _trials = df_nodes.loc[df_nodes["node_type"] == "trial", "node_id"]
+    _has_cond = _trials.isin(trial_condition["trial"])
+    _has_drug = _trials.isin(trial_intervention["trial"]) | _trials.isin(trial_rxcui_direct["trial"])
+
+    total_trials = len(_trials)
+    trials_without_drug = int((~_has_drug).sum())
+    trials_without_condition = int((~_has_cond).sum())
+
+    df_trial_completeness = pd.DataFrame(
+        {
+            "category": ["condition + drug", "condition only", "drug only", "neither"],
+            "trials": [
+                int((_has_cond & _has_drug).sum()),
+                int((_has_cond & ~_has_drug).sum()),
+                int((~_has_cond & _has_drug).sum()),
+                int((~_has_cond & ~_has_drug).sum()),
+            ],
+        }
+    )
+    df_trial_completeness["percent"] = (df_trial_completeness["trials"] / max(total_trials, 1) * 100).round(2)
+    df_trial_completeness
+    return (
         df_trial_completeness,
-        fig_q3,
-        q3_view,
         total_trials,
-        trial_nodes,
-        trials_cond_only,
-        trials_int_only,
-        trials_neither,
-        trials_with_both,
+        trials_without_condition,
+        trials_without_drug,
     )
 
 
 @app.cell
-def _(q3_view):
-    q3_view
-    return
+def _(df_edges, pd):
+    # Equivalence (same_*) edges: how many nodes they touch and the largest per-node fan-out.
+    # A clique of k nodes gives every node degree k-1; a capped star gives one hub of degree k-1 and leaves of 1.
+    _rows = []
+    for _etype in sorted(t for t in df_edges["edge_type"].dropna().unique() if str(t).startswith("same_")):
+        _e = df_edges[df_edges["edge_type"] == _etype]
+        _d = pd.concat([_e["source"], _e["target"]]).value_counts()
+        _rows.append(
+            {
+                "edge_type": _etype,
+                "edges": len(_e),
+                "nodes_touched": len(_d),
+                "max_degree": int(_d.max()),
+                "mean_degree": round(float(_d.mean()), 2),
+                "share_of_all_edges_pct": round(len(_e) / len(df_edges) * 100, 2),
+            }
+        )
+    df_equivalence = pd.DataFrame(_rows)
+    df_equivalence
+    return (df_equivalence,)
 
 
 @app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 4: What is the entity resolution mapping rate from raw free-text interventions to standardized RxCUIs, and which unmapped terms cause the greatest coverage loss?
+def _(df_edges, pd, plt):
+    # Class-annotation edges (rxcui -> RxClass): class type / relation mix and Jev score distribution
+    class_edges = df_edges[df_edges["class_type"].notna()].copy()
+    class_edges["score"] = pd.to_numeric(class_edges["score"], errors="coerce")
 
-### Investigation & Methodology
-Raw interventions in clinical trials are unstructured strings entered by investigators (e.g., "Aspirin 81 mg oral tablet", "Chemotherapy regimen", "Placebo"). Standardizing them to RxCUI concepts via RxNav bridges clinical data to external pharmacology knowledge bases. 
-
-However, approximate string matching can fail or drop terms. The code below measures the exact resolution rate (`intervention -> rxcui`), plots mapped vs. unmapped intervention frequency, and ranks the most frequent unmapped interventions across trials to pinpoint where ontology mapping fails.
-        """
-    )
-    return
-
-
-@app.cell
-def _(graph, mo, pd, plt):
-    int_nodes = [n for n, d in graph.nodes(data=True) if d.get("node_type") == "intervention"]
-    total_ints = len(int_nodes)
-
-    mapped_ints = []
-    unmapped_ints = []
-
-    for i_node in int_nodes:
-        has_rxcui = any(graph.nodes[nbr].get("node_type") == "rxcui" for nbr in graph.neighbors(i_node))
-        trial_deg = sum(1 for nbr in graph.neighbors(i_node) if graph.nodes[nbr].get("node_type") == "trial")
-        label = graph.nodes[i_node].get("label", i_node)
-        if has_rxcui:
-            mapped_ints.append((i_node, label, trial_deg))
-        else:
-            unmapped_ints.append((i_node, label, trial_deg))
-
-    mapped_count = len(mapped_ints)
-    unmapped_count = len(unmapped_ints)
-    mapping_rate = (mapped_count / total_ints) * 100 if total_ints > 0 else 0
-
-    top_unmapped = sorted(unmapped_ints, key=lambda x: x[2], reverse=True)[:20]
-    df_top_unmapped = pd.DataFrame(
-        [{"Intervention Term": item[1], "Associated Trial Count": item[2]} for item in top_unmapped]
+    df_class_mix = (
+        class_edges.groupby(["class_type", "rela"])["score"]
+        .agg(edges="size", mean_score="mean", median_score="median")
+        .round(4)
+        .reset_index()
+        .sort_values("edges", ascending=False)
     )
 
-    fig_q4, ax_q4 = plt.subplots(figsize=(9, 4))
-    ax_q4.bar(["Mapped to RxCUI", "Unmapped Free-Text"], [mapped_count, unmapped_count], color=["#10b981", "#ef4444"], width=0.5)
-    ax_q4.set_title(f"Intervention RxCUI Resolution Coverage (Mapping Rate: {mapping_rate:.1f}%)", fontsize=11, fontweight="bold")
-    ax_q4.set_ylabel("Intervention Count")
-    ax_q4.grid(axis="y", linestyle="--", alpha=0.5)
-    for idx_b, val_b in enumerate([mapped_count, unmapped_count]):
-        ax_q4.text(idx_b, val_b + 500, f"{val_b:,} ({(val_b/total_ints)*100:.1f}%)", ha="center", fontweight="bold")
+    _fig, _ax = plt.subplots(figsize=(8, 3.5))
+    _ax.hist(class_edges["score"].dropna(), bins=40)
+    _ax.set_title("Jev score on rxcui -> class edges")
+    _ax.set_xlabel("score")
+    _ax.set_ylabel("edges")
+    _ax.grid(axis="y", linestyle="--", alpha=0.5)
     plt.tight_layout()
-
-    q4_view = mo.vstack([
-        mo.as_html(fig_q4),
-        mo.md("#### Top 20 Most Prevalent Unmapped Clinical Interventions (Resolution Bottlenecks)"),
-        mo.ui.table(df_top_unmapped),
-    ])
-    return (
-        df_top_unmapped,
-        fig_q4,
-        int_nodes,
-        mapped_count,
-        mapped_ints,
-        mapping_rate,
-        q4_view,
-        top_unmapped,
-        total_ints,
-        unmapped_count,
-        unmapped_ints,
-    )
+    _ax
+    return class_edges, df_class_mix
 
 
 @app.cell
-def _(q4_view):
-    q4_view
+def _(df_class_mix):
+    df_class_mix
     return
 
 
 @app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 5: What are the primary hub entities in the knowledge graph, and do non-informative hubs (e.g. Placebo) distort degree centrality?
-
-### Investigation & Methodology
-In biomedical graphs, extreme hubs can represent either clinically significant blockbuster drugs/common diseases, or non-informative artifacts (such as "Placebo", "Normal Saline", or "Healthy"). Non-informative hubs create artificial shortcuts connecting thousands of unrelated trials and diseases.
-
-The code below calculates the degree distribution across standardized RxCUI drug hubs and MeSH condition hubs, highlights the top 15 hubs in each category, and flags potential non-informative hubs.
-        """
+def _(class_edges, np, pd):
+    # Per-drug class scores should sum to 1.0 (score_rxclasses_with_jev normalizes them)
+    _src_is_rx = class_edges["source_type"] == "rxcui"
+    class_edges["rx_node"] = np.where(_src_is_rx, class_edges["source"], class_edges["target"])
+    score_sum_by_rx = class_edges.groupby("rx_node")["score"].sum()
+    bad_score_sums = int((~np.isclose(score_sum_by_rx, 1.0, atol=1e-3)).sum())
+    pd.DataFrame(
+        [
+            {
+                "rxcui nodes with class edges": len(score_sum_by_rx),
+                "score sum != 1.0 (tol 1e-3)": bad_score_sums,
+                "min sum": round(float(score_sum_by_rx.min()), 4) if len(score_sum_by_rx) else None,
+                "max sum": round(float(score_sum_by_rx.max()), 4) if len(score_sum_by_rx) else None,
+            }
+        ]
     )
-    return
+    return bad_score_sums, score_sum_by_rx
 
 
 @app.cell
-def _(graph, mo, pd, plt):
-    rxcui_nodes = [n for n, d in graph.nodes(data=True) if d.get("node_type") == "rxcui"]
-    condition_nodes = [n for n, d in graph.nodes(data=True) if d.get("node_type") == "condition"]
+def _(df_nodes, pd):
+    # Most common entities. Annotated-graph nodes are trial-scoped, so count distinct trials (nct_id), not nodes.
+    def top_entities(node_type: str, key_cols: list, n: int = 15) -> pd.DataFrame:
+        _d = df_nodes[df_nodes["node_type"] == node_type]
+        _keys = [c for c in key_cols if c in _d.columns]
+        if _d.empty or not _keys:
+            return pd.DataFrame()
+        _counter = "nct_id" if "nct_id" in _d.columns else "node_id"
+        return (
+            _d.groupby(_keys, dropna=False)[_counter].nunique()
+            .sort_values(ascending=False).head(n).rename("trials").reset_index()
+        )
 
-    rxcui_rankings = []
-    for r in rxcui_nodes:
-        deg = graph.degree(r)
-        rxcui_val = graph.nodes[r].get("rxcui", "")
-        name = graph.nodes[r].get("label") or graph.nodes[r].get("name") or r
-        rxcui_rankings.append({"RxCUI": rxcui_val, "Drug Concept": name, "Degree (Interventions Linked)": deg})
-
-    df_top_rxcui = pd.DataFrame(rxcui_rankings).sort_values(by="Degree (Interventions Linked)", ascending=False).reset_index(drop=True)
-
-    condition_rankings = []
-    for c in condition_nodes:
-        deg = graph.degree(c)
-        c_name = graph.nodes[c].get("label", c)
-        condition_rankings.append({"Condition Term": c_name, "Degree (Trials Linked)": deg})
-
-    df_top_conditions = pd.DataFrame(condition_rankings).sort_values(by="Degree (Trials Linked)", ascending=False).reset_index(drop=True)
-
-    fig_q5, (ax_r, ax_c) = plt.subplots(1, 2, figsize=(14, 5))
-    top10_r = df_top_rxcui.head(10)
-    ax_r.barh(top10_r["Drug Concept"][::-1], top10_r["Degree (Interventions Linked)"][::-1], color="#0284c7")
-    ax_r.set_title("Top 10 Standardized RxCUI Hubs", fontsize=11, fontweight="bold")
-    ax_r.set_xlabel("Degree")
-    ax_r.grid(axis="x", linestyle="--", alpha=0.5)
-
-    top10_c = df_top_conditions.head(10)
-    ax_c.barh(top10_c["Condition Term"][::-1], top10_c["Degree (Trials Linked)"][::-1], color="#ea580c")
-    ax_c.set_title("Top 10 Disease Condition Hubs", fontsize=11, fontweight="bold")
-    ax_c.set_xlabel("Degree")
-    ax_c.grid(axis="x", linestyle="--", alpha=0.5)
-    plt.tight_layout()
-
-    q5_view = mo.vstack([
-        mo.as_html(fig_q5),
-        mo.hstack([
-            mo.vstack([mo.md("#### Top RxCUI Hubs"), mo.ui.table(df_top_rxcui.head(15))]),
-            mo.vstack([mo.md("#### Top Condition Hubs"), mo.ui.table(df_top_conditions.head(15))]),
-        ], justify="space-around"),
-    ])
+    df_top_conditions = top_entities("condition", ["label"])
+    df_top_drugs = top_entities("rxcui", ["rxcui", "name"])
+    df_top_classes = top_entities("rxcui_class", ["class_type", "rela", "class_name"])
+    df_top_raw_interventions = top_entities("intervention", ["raw_name"])
     return (
-        condition_nodes,
+        df_top_classes,
         df_top_conditions,
-        df_top_rxcui,
-        fig_q5,
-        q5_view,
-        rxcui_nodes,
+        df_top_drugs,
+        df_top_raw_interventions,
+        top_entities,
     )
 
 
 @app.cell
-def _(q5_view):
-    q5_view
+def _(df_top_conditions):
+    df_top_conditions
     return
 
 
 @app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 6: What is the quality and distribution of RxNav approximate match confidence scores?
-
-### Investigation & Methodology
-When mapping interventions via RxNav's approximate match endpoint, RxNav assigns an empirical matching confidence score (typically higher for exact/close vocabulary tokens). If scores skew heavily towards low confidence values (< 10.0), false-positive drug hub linkages may be present in the knowledge graph.
-
-The code below extracts the distribution of `score` values stored on all RxCUI nodes, bins them into score confidence tiers, and visualizes the score density.
-        """
-    )
+def _(df_top_drugs):
+    df_top_drugs
     return
 
 
 @app.cell
-def _(graph, mo, pd, plt):
-    score_records = []
-    for node_id, data in graph.nodes(data=True):
-        if data.get("node_type") == "rxcui" and "score" in data:
-            try:
-                s_val = float(data["score"])
-                score_records.append({
-                    "Node ID": node_id,
-                    "RxCUI": data.get("rxcui", ""),
-                    "Drug Label": data.get("label", node_id),
-                    "Score": s_val,
-                    "Rank": data.get("rank", "1"),
-                    "Source": data.get("source", "N/A"),
-                })
-            except (ValueError, TypeError):
-                pass
+def _(df_top_classes):
+    df_top_classes
+    return
 
-    df_scores = pd.DataFrame(score_records)
 
-    if not df_scores.empty:
-        score_series = df_scores["Score"]
-        stats_summary = pd.DataFrame([{
-            "Total Scored Nodes": len(score_series),
-            "Mean Score": f"{score_series.mean():.2f}",
-            "Median Score": f"{score_series.median():.2f}",
-            "Min Score": f"{score_series.min():.2f}",
-            "Max Score": f"{score_series.max():.2f}",
-            "Scores < 15.0 (%)": f"{(score_series < 15.0).mean() * 100:.1f}%",
-            "Scores >= 25.0 (%)": f"{(score_series >= 25.0).mean() * 100:.1f}%",
-        }])
+@app.cell
+def _(df_top_raw_interventions):
+    df_top_raw_interventions
+    return
 
-        fig_q6, ax_q6 = plt.subplots(figsize=(9, 4))
-        ax_q6.hist(score_series, bins=35, color="#6366f1", edgecolor="#312e81", alpha=0.85)
-        ax_q6.axvline(score_series.median(), color="#ef4444", linestyle="--", linewidth=1.5, label=f"Median ({score_series.median():.1f})")
-        ax_q6.set_title("Distribution of RxNav Candidate Matching Confidence Scores", fontsize=11, fontweight="bold")
-        ax_q6.set_xlabel("Confidence Score")
-        ax_q6.set_ylabel("Count of RxCUI Nodes")
-        ax_q6.legend()
-        ax_q6.grid(axis="y", linestyle="--", alpha=0.5)
-        plt.tight_layout()
 
-        lowest_confidence = df_scores.sort_values(by="Score", ascending=True).head(10)
-        highest_confidence = df_scores.sort_values(by="Score", ascending=False).head(10)
+@app.cell
+def _(degree, df_nodes, df_edges, pd, plt):
+    # Trial degree distribution and outliers (multi-arm / basket trials)
+    _trial_ids = df_nodes.loc[df_nodes["node_type"] == "trial", "node_id"]
+    trial_degree = degree.reindex(_trial_ids)
 
-        q6_view = mo.vstack([
-            mo.ui.table(stats_summary),
-            mo.as_html(fig_q6),
-            mo.hstack([
-                mo.vstack([mo.md("#### Lowest Confidence Mappings (Potential False Positives)"), mo.ui.table(lowest_confidence)]),
-                mo.vstack([mo.md("#### Highest Confidence Mappings"), mo.ui.table(highest_confidence)]),
-            ], justify="space-around"),
-        ])
-    else:
-        q6_view = mo.md("_No score attributes found on RxCUI nodes._")
-    return (
-        df_scores,
-        fig_q6,
-        q6_view,
+    df_trial_degree_summary = pd.DataFrame(
+        [
+            {
+                "trials": len(trial_degree),
+                "mean": round(float(trial_degree.mean()), 2),
+                "median": float(trial_degree.median()),
+                "p95": float(trial_degree.quantile(0.95)),
+                "p99": float(trial_degree.quantile(0.99)),
+                "max": int(trial_degree.max()) if len(trial_degree) else 0,
+            }
+        ]
     )
 
-
-@app.cell
-def _(q6_view):
-    q6_view
-    return
-
-
-@app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 7: Does the degree distribution follow scale-free (power-law) dynamics, and what does the trial-degree distribution reveal about trial design?
-
-### Investigation & Methodology
-Natural biomedical networks are typically scale-free: a small number of entities have exceptionally high connectivity, while the vast majority have modest degree. However, trials are finite clinical protocols that typically test 1 to 5 interventions across 1 to 4 conditions.
-
-The code below inspects the degree distribution of `trial` nodes to verify that clinical trial complexity matches real-world clinical practice, and checks for extreme trial degree outliers (which might indicate data amalgamation errors).
-        """
-    )
-    return
-
-
-@app.cell
-def _(graph, mo, pd, plt):
-    trial_degrees = [graph.degree(n) for n, d in graph.nodes(data=True) if d.get("node_type") == "trial"]
-    series_td = pd.Series(trial_degrees)
-
-    df_td_summary = pd.DataFrame([{
-        "Total Trials": len(series_td),
-        "Mean Degree": f"{series_td.mean():.2f}",
-        "Median Degree": f"{series_td.median():.0f}",
-        "Min Degree": series_td.min(),
-        "Max Degree": series_td.max(),
-        "95th Percentile": f"{series_td.quantile(0.95):.0f}",
-        "99th Percentile": f"{series_td.quantile(0.99):.0f}",
-    }])
-
-    fig_q7, (ax_d1, ax_d2) = plt.subplots(1, 2, figsize=(13, 4.2))
-    ax_d1.hist(series_td, bins=range(1, 25), color="#06b6d4", edgecolor="#0891b2", align="left")
-    ax_d1.set_title("Clinical Trial Degree Distribution (Degree <= 25)", fontsize=11, fontweight="bold")
-    ax_d1.set_xlabel("Degree (Conditions + Interventions)")
-    ax_d1.set_ylabel("Trial Count")
-    ax_d1.grid(axis="y", linestyle="--", alpha=0.5)
-
-    counts_by_deg = series_td.value_counts().sort_index()
-    ax_d2.loglog(counts_by_deg.index, counts_by_deg.values, marker="o", linestyle="none", color="#0e7490", alpha=0.7)
-    ax_d2.set_title("Log-Log Degree Distribution for Clinical Trials", fontsize=11, fontweight="bold")
-    ax_d2.set_xlabel("Log(Degree)")
-    ax_d2.set_ylabel("Log(Frequency)")
-    ax_d2.grid(True, linestyle="--", alpha=0.5)
+    _fig, (_a1, _a2) = plt.subplots(1, 2, figsize=(11, 3.5))
+    _a1.hist(trial_degree, bins=range(0, 26), align="left")
+    _a1.set_title("Trial degree (<= 25)")
+    _a1.set_xlabel("degree")
+    _a1.set_ylabel("trials")
+    _counts = trial_degree.value_counts().sort_index()
+    _counts = _counts[_counts.index > 0]
+    _a2.loglog(_counts.index, _counts.values, marker="o", linestyle="none")
+    _a2.set_title("Trial degree, log-log")
+    _a2.set_xlabel("degree")
+    _a2.set_ylabel("trials")
+    for _a in (_a1, _a2):
+        _a.grid(True, linestyle="--", alpha=0.5)
     plt.tight_layout()
-
-    outlier_trials = []
-    for n, d in graph.nodes(data=True):
-        if d.get("node_type") == "trial" and graph.degree(n) >= 20:
-            c_count = sum(1 for nbr in graph.neighbors(n) if graph.nodes[nbr].get("node_type") == "condition")
-            i_count = sum(1 for nbr in graph.neighbors(n) if graph.nodes[nbr].get("node_type") == "intervention")
-            outlier_trials.append({
-                "NCT ID": n,
-                "Total Degree": graph.degree(n),
-                "Condition Count": c_count,
-                "Intervention Count": i_count,
-            })
-    df_outlier_trials = pd.DataFrame(outlier_trials).sort_values(by="Total Degree", ascending=False).head(15)
-
-    q7_view = mo.vstack([
-        mo.ui.table(df_td_summary),
-        mo.as_html(fig_q7),
-        mo.md("#### Trials with Exceptionally High Degree (>= 20 Links - Multi-Arm / Basket Trials)"),
-        mo.ui.table(df_outlier_trials),
-    ])
-    return (
-        df_outlier_trials,
-        df_td_summary,
-        fig_q7,
-        q7_view,
-    )
+    _fig
+    return df_trial_degree_summary, trial_degree
 
 
 @app.cell
-def _(q7_view):
-    q7_view
+def _(df_trial_degree_summary):
+    df_trial_degree_summary
     return
 
 
 @app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 8: How rich are the clinical condition to standardized drug paths, and what are the most frequently co-investigated drug-disease pairs?
-
-### Investigation & Methodology
-The core clinical utility of this knowledge graph is tracing indirect paths between diseases and standardized drugs:
-$$\\text{Condition} \\longleftrightarrow \\text{Trial} \\longleftrightarrow \\text{Intervention} \\longleftrightarrow \\text{RxCUI}$$
-A high path density across diverse trials indicates strong clinical interest and validated therapeutic indication.
-
-The code below traces all 3-hop walks connecting conditions to standardized RxCUIs across shared clinical trials, aggregates the co-occurrence frequency, and displays the top disease-drug therapeutic pairings discovered in the graph.
-        """
+def _(trial_degree):
+    trial_degree.sort_values(ascending=False).head(15).rename("degree").reset_index().rename(
+        columns={"node_id": "trial"}
     )
     return
 
 
 @app.cell
-def _(Counter, graph, mo, pd, plt):
-    pair_counter = Counter()
-    condition_nodes_set = set(n for n, d in graph.nodes(data=True) if d.get("node_type") == "condition")
+def _(df_nodes, intervention_rxcui, pd, trial_condition, trial_intervention):
+    # Condition <-> drug pairs through shared trials: condition - trial - intervention - rxcui
+    _cond_label = df_nodes.drop_duplicates("node_id").set_index("node_id")["label"]
+    _drug_name = df_nodes.drop_duplicates("node_id").set_index("node_id")["name"]
 
-    for c_node in list(condition_nodes_set)[:1200]:
-        c_label = graph.nodes[c_node].get("label", c_node)
-        for t_nbr in graph.neighbors(c_node):
-            if graph.nodes[t_nbr].get("node_type") == "trial":
-                for int_nbr in graph.neighbors(t_nbr):
-                    if graph.nodes[int_nbr].get("node_type") == "intervention":
-                        for rx_nbr in graph.neighbors(int_nbr):
-                            if graph.nodes[rx_nbr].get("node_type") == "rxcui":
-                                rx_label = graph.nodes[rx_nbr].get("label", rx_nbr)
-                                pair_counter[(c_label, rx_label)] += 1
-
-    top_pairs = pair_counter.most_common(20)
-    df_top_pairs = pd.DataFrame(
-        [{"Condition": p[0][0], "Standardized Drug (RxCUI)": p[0][1], "Shared Trial Paths": p[1]}
-         for p in top_pairs]
+    _paths = (
+        trial_condition.merge(trial_intervention, on="trial")
+        .merge(intervention_rxcui, on="intervention")
     )
+    _paths["condition_name"] = _paths["condition"].map(_cond_label).str.lower()
+    _paths["drug"] = _paths["rxcui"].map(_drug_name)
 
-    fig_q8, ax_q8 = plt.subplots(figsize=(11, 5.5))
-    pair_labels = [f"{p[0][0][:20]} + {p[0][1][:20]}" for p in top_pairs[:12]]
-    pair_vals = [p[1] for p in top_pairs[:12]]
-    ax_q8.barh(pair_labels[::-1], pair_vals[::-1], color="#ec4899", edgecolor="#be185d")
-    ax_q8.set_title("Top Validated Condition-Drug Co-investigation Pairs in Graph", fontsize=11, fontweight="bold")
-    ax_q8.set_xlabel("Distinct Trial Walk Count")
-    ax_q8.grid(axis="x", linestyle="--", alpha=0.5)
-    plt.tight_layout()
-
-    q8_view = mo.vstack([
-        mo.as_html(fig_q8),
-        mo.md("#### Top Condition ↔ Drug Therapeutic Linkages (3-Hop Paths)"),
-        mo.ui.table(df_top_pairs),
-    ])
-    return (
-        df_top_pairs,
-        fig_q8,
-        q8_view,
+    df_condition_drug_pairs = (
+        _paths.groupby(["condition_name", "drug"])["trial"].nunique()
+        .sort_values(ascending=False).head(20).rename("trials").reset_index()
+        if len(_paths)
+        else pd.DataFrame(columns=["condition_name", "drug", "trials"])
     )
-
-
-@app.cell
-def _(q8_view):
-    q8_view
-    return
-
-
-@app.cell
-def _(mo):
-    mo.md(
-        """
-# Question 9: What are the primary structural anomalies, data hygiene issues, and recommendations for this knowledge graph?
-
-### Synthesis & Automated Quality Audit
-Based on the empirical questions investigated above, the automated check below aggregates critical data quality metrics into an actionable audit report.
-        """
-    )
-    return
+    df_condition_drug_pairs
+    return (df_condition_drug_pairs,)
 
 
 @app.cell
 def _(
-    giant_comp_pct,
-    mapping_rate,
-    mo,
-    num_isolated,
+    bad_score_sums,
+    dangling_edges,
+    df_edges,
+    df_equivalence,
+    duplicate_node_ids,
+    giant_component_pct,
+    isolated_nodes,
+    n_components,
     pd,
-    self_loops_count,
-    total_components,
-    trials_neither,
-    unmapped_count,
+    self_loops,
+    total_trials,
+    trials_without_condition,
+    trials_without_drug,
 ):
-    audit_checks = [
-        {
-            "Check Category": "Schema Integrity",
-            "Observed Metric": f"Self-loops: {self_loops_count}",
-            "Status": "PASSED" if self_loops_count == 0 else "FAILED",
-            "Recommendation": "No action needed; strict bipartite/tripartite edges maintained."
-        },
-        {
-            "Check Category": "Graph Disconnection",
-            "Observed Metric": f"{num_isolated} isolates, {total_components:,} components (GCC = {giant_comp_pct:.1f}%)",
-            "Status": "HEALTHY" if num_isolated == 0 and giant_comp_pct > 90 else "WARNING",
-            "Recommendation": "The GCC captures >94% of entities. Small components represent isolated single-disease niche trials."
-        },
-        {
-            "Check Category": "Trial Connectivity",
-            "Observed Metric": f"{trials_neither} unlinked trials",
-            "Status": "PASSED" if trials_neither == 0 else "WARNING",
-            "Recommendation": "All trials link to clinical conditions; ~31% of trials lack drug interventions (observational or procedural)."
-        },
-        {
-            "Check Category": "RxCUI Mapping Coverage",
-            "Observed Metric": f"{mapping_rate:.1f}% mapped ({unmapped_count:,} unmapped interventions)",
-            "Status": "ACTION NEEDED" if mapping_rate < 60 else "ACCEPTABLE",
-            "Recommendation": "Expand RxNav fuzzy matching with Gemma-based LLM entity resolution (Jev) to map remaining free-text drug strings."
-        },
-        {
-            "Check Category": "Non-Informative Hubs",
-            "Observed Metric": "Placebo is #1 drug hub (degree = 900)",
-            "Status": "CRITICAL RISK",
-            "Recommendation": "Prune or down-weight 'Placebo' nodes before running graph embeddings (Node2Vec, TransE, GCN) to prevent false topological bridging."
-        },
-    ]
-
-    df_audit = pd.DataFrame(audit_checks)
-
-    q9_view = mo.vstack([
-        mo.md("### Knowledge Graph Quality Scorecard"),
-        mo.ui.table(df_audit),
-    ])
-    return audit_checks, df_audit, q9_view
-
-
-@app.cell
-def _(q9_view):
-    q9_view
-    return
+    # Scorecard: measured values only
+    _same_pct = float(df_equivalence["share_of_all_edges_pct"].sum()) if len(df_equivalence) else 0.0
+    df_scorecard = pd.DataFrame(
+        [
+            ("duplicate node ids", duplicate_node_ids),
+            ("self-loops", self_loops),
+            ("edge endpoints missing from nodes file", dangling_edges),
+            ("isolated nodes", isolated_nodes),
+            ("connected components", n_components),
+            ("giant component (% of nodes)", round(giant_component_pct, 2)),
+            ("trials without a condition (%)", round(trials_without_condition / max(total_trials, 1) * 100, 2)),
+            ("trials without a drug (%)", round(trials_without_drug / max(total_trials, 1) * 100, 2)),
+            ("same_* equivalence edges (% of all edges)", round(_same_pct, 2)),
+            ("rxcui nodes whose class scores don't sum to 1", bad_score_sums),
+            ("total edges", len(df_edges)),
+        ],
+        columns=["metric", "value"],
+    )
+    df_scorecard
+    return (df_scorecard,)
 
 
 if __name__ == "__main__":
