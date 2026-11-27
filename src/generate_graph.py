@@ -2,7 +2,6 @@
 
 import argparse
 import gc
-import itertools
 import json
 import os
 from pathlib import Path
@@ -472,7 +471,7 @@ def stream_annotated_graph_to_parquet(
 
     Peak memory is one batch of trials plus a hub index (one entry per distinct condition / intervention /
     RxCUI / class). Cross-trial equivalence edges use a star per concept (first-seen node is the hub), which
-    equals assemble_annotated_graph(..., max_clique_size=1).
+    equals assemble_annotated_graph(...).
     """
     import shutil
 
@@ -667,41 +666,19 @@ def add_cross_trial_equivalence_edges(
     graph: nx.Graph,
     nodesByKey: Mapping[str, Sequence[str]],
     edgeType: str,
-    max_clique_size: Optional[int] = None,
 ) -> None:
-    """Connects pairs of trial-scoped nodes across distinct trials that share the same concept.
+    """Connects trial-scoped nodes across distinct trials that share the same concept.
 
-    If max_clique_size is set and the number of nodes sharing a concept exceeds it,
-    nodes are linked via a hub node in a star topology to prevent quadratic edge explosion.
+    Each concept gets a star: the first node is the hub and every other node links to it, so a concept
+    shared by k nodes costs k-1 edges (a clique would cost k*(k-1)/2 and grows quadratically).
     """
-    for key, nodes in nodesByKey.items():
+    for nodes in nodesByKey.values():
         uniqueNodes = list(dict.fromkeys(nodes))
-        nodeCount = len(uniqueNodes)
-        if nodeCount < 2:
+        if len(uniqueNodes) < 2:
             continue
-
-        if max_clique_size is not None and nodeCount > max_clique_size:
-            logger.warning(
-                f"Concept '{key}' has {nodeCount} instances (exceeds max_clique_size={max_clique_size}). "
-                f"Connecting via star hub topology to avoid quadratic memory explosion."
-            )
-            hubNode = uniqueNodes[0]
-            for leafNode in uniqueNodes[1:]:
-                graph.add_edge(
-                    hubNode,
-                    leafNode,
-                    edge_type=edgeType,
-                    label=edgeType,
-                )
-            continue
-
-        for u, v in itertools.combinations(uniqueNodes, 2):
-            graph.add_edge(
-                u,
-                v,
-                edge_type=edgeType,
-                label=edgeType,
-            )
+        hubNode = uniqueNodes[0]
+        for leafNode in uniqueNodes[1:]:
+            graph.add_edge(hubNode, leafNode, edge_type=edgeType, label=edgeType)
 
 
 def index_conditions_by_nct(trialConditions: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
@@ -839,7 +816,6 @@ def assemble_annotated_graph(
     trialRecordsByNct: Mapping[str, Mapping[str, Any]],
     trialConditions: Sequence[tuple[str, str]],
     annotationsByNct: Mapping[str, Mapping[str, Any]] | Iterable[tuple[str, Mapping[str, Any]]],
-    max_clique_size: Optional[int] = None,
     include_unannotated: bool = False,
 ) -> nx.Graph:
     """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges.
@@ -895,10 +871,10 @@ def assemble_annotated_graph(
             attach_condition_nodes_for_trial(graph, nct, trialConditionsList, condNodesByKey)
 
     # Cross-trial equivalence edges (connecting unmerged instances)
-    add_cross_trial_equivalence_edges(graph, condNodesByKey, "same_condition", max_clique_size=max_clique_size)
-    add_cross_trial_equivalence_edges(graph, intNodesByKey, "same_intervention", max_clique_size=max_clique_size)
-    add_cross_trial_equivalence_edges(graph, rxNodesByKey, "same_rxcui", max_clique_size=max_clique_size)
-    add_cross_trial_equivalence_edges(graph, classNodesByKey, "same_class", max_clique_size=max_clique_size)
+    add_cross_trial_equivalence_edges(graph, condNodesByKey, "same_condition")
+    add_cross_trial_equivalence_edges(graph, intNodesByKey, "same_intervention")
+    add_cross_trial_equivalence_edges(graph, rxNodesByKey, "same_rxcui")
+    add_cross_trial_equivalence_edges(graph, classNodesByKey, "same_class")
 
     return graph
 
@@ -958,7 +934,6 @@ def generate_graph(
     toLog: bool = False,
     hasResults: bool = False,
     annotations_path: Optional[Path | str] = None,
-    max_clique_size: Optional[int] = None,
     in_memory: bool = False,
     batch_size: int = 5000,
 ) -> nx.Graph:
@@ -1011,7 +986,7 @@ def generate_graph(
         if toExport and not in_memory:
             logger.info(
                 f"Streaming annotated graph to Parquet in batches of {batch_size} trials "
-                f"(star topology for cross-trial equivalence edges; max_clique_size is not used)..."
+                f"(star topology for cross-trial equivalence edges)..."
             )
             nodes_p, edges_p = stream_annotated_graph_to_parquet(
                 ann_path, data_dir, output_dir, "aact_annotated_graph", max_trials=n, batch_size=batch_size
@@ -1039,10 +1014,6 @@ def generate_graph(
         )
         logger.info(f"Extracted conditions. {format_memory_notice()}")
 
-        clique_limit = max_clique_size if max_clique_size is not None else (
-            int(os.getenv("MAX_CLIQUE_SIZE")) if os.getenv("MAX_CLIQUE_SIZE") else None
-        )
-
         logger.info("Assembling annotated trial-scoped NetworkX graph via streamed annotations...")
         annotation_stream = stream_annotations_from_file(ann_path, max_trials=n)
         graph = assemble_annotated_graph(
@@ -1050,7 +1021,6 @@ def generate_graph(
             trialRecordsByNct=trial_records,
             trialConditions=trial_conditions,
             annotationsByNct=annotation_stream,
-            max_clique_size=clique_limit,
         )
 
         # Release intermediate extraction tables to free memory
@@ -1189,18 +1159,10 @@ if __name__ == "__main__":
         help="Path to annotations.json to build the trial-scoped annotated graph",
     )
     parser.add_argument(
-        "--max_clique_size",
-        type=int,
-        default=None,
-        dest="max_clique_size",
-        help="Maximum clique size for cross-trial equivalence edges (prevents quadratic edge explosion on hubs)",
-    )
-
-    parser.add_argument(
         "--in_memory",
         action="store_true",
         dest="in_memory",
-        help="Build the whole annotated graph in RAM instead of streaming to Parquet (needs lots of memory; use with --max_clique_size)",
+        help="Build the whole annotated graph in RAM instead of streaming to Parquet (needs much more memory than streaming)",
     )
     parser.add_argument(
         "--batch_size",
@@ -1222,7 +1184,6 @@ if __name__ == "__main__":
         toLog=args.log,
         hasResults=args.has_results,
         annotations_path=args.annotations_path,
-        max_clique_size=args.max_clique_size,
         in_memory=args.in_memory,
         batch_size=args.batch_size,
     )

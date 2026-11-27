@@ -72,7 +72,6 @@ def test_streaming_matches_in_memory_star_graph(tmp_path: Path, patched) -> None
     ncts = [n for n, d in annotations.items() if d["interventions"]]
     ref = gg.assemble_annotated_graph(
         ncts, _fake_extract(ncts, None), _fake_conditions(set(ncts), None, None)[0], annotations,
-        max_clique_size=1,  # star per concept, hub = first seen
     )
 
     assert set(df_nodes["node_id"]) == set(ref.nodes)

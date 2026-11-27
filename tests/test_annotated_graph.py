@@ -272,29 +272,18 @@ def test_scan_ncts_from_annotations(tmp_path: Path) -> None:
     assert ncts_limited == [f"NCT000000{i:02d}" for i in range(1, 6)]
 
 
-def test_cross_trial_equivalence_clique_capping() -> None:
-    """Tests that max_clique_size bounds connections to a star topology when exceeded."""
+def test_cross_trial_equivalence_edges_form_a_star() -> None:
+    """A concept shared by k nodes costs k-1 edges (hub = first node), never a clique."""
     import networkx as nx
 
-    # Case A: Below limit -> full clique (4 nodes -> 6 edges)
-    graph_a = nx.Graph()
+    graph = nx.Graph()
     for n in ["n1", "n2", "n3", "n4"]:
-        graph_a.add_node(n)
-    nodes_by_key = {"concept_1": ["n1", "n2", "n3", "n4"]}
-    add_cross_trial_equivalence_edges(graph_a, nodes_by_key, "same_concept", max_clique_size=5)
-    assert graph_a.number_of_edges() == 6
-
-    # Case B: Exceeds limit -> star hub (4 nodes -> 3 edges instead of 6)
-    graph_b = nx.Graph()
-    for n in ["n1", "n2", "n3", "n4"]:
-        graph_b.add_node(n)
-    add_cross_trial_equivalence_edges(graph_b, nodes_by_key, "same_concept", max_clique_size=3)
-    assert graph_b.number_of_edges() == 3
-    # Check that n1 acts as the hub
-    assert graph_b.has_edge("n1", "n2")
-    assert graph_b.has_edge("n1", "n3")
-    assert graph_b.has_edge("n1", "n4")
-    assert not graph_b.has_edge("n2", "n3")
+        graph.add_node(n)
+    add_cross_trial_equivalence_edges(graph, {"concept_1": ["n1", "n2", "n3", "n4"], "solo": ["n1"]}, "same_concept")
+    assert graph.number_of_edges() == 3
+    assert all(graph.has_edge("n1", leaf) for leaf in ("n2", "n3", "n4"))
+    assert not graph.has_edge("n2", "n3")
+    assert all(d["edge_type"] == "same_concept" for _, _, d in graph.edges(data=True))
 
 
 def test_batch_parquet_export_roundtrip(tmp_path: Path) -> None:
@@ -353,7 +342,7 @@ def test_same_class_equivalence_requires_same_rela() -> None:
 
 
 def test_unmatched_trials_excluded_by_default() -> None:
-    """Regression: trials recorded as {"interventions": []} must not enter the graph (or form condition cliques)."""
+    """Regression: trials recorded as {"interventions": []} must not enter the graph (or form same_condition edges)."""
     ncts = ["NCT00000001", "NCT00000002", "NCT00000003"]
     ann = {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": {"interventions": []}, "NCT00000003": {"interventions": []}}
     conds = [(n, "Diabetes") for n in ncts]

@@ -260,7 +260,7 @@ def _(df_nodes, pd, trial_condition, trial_intervention, trial_rxcui_direct):
 @app.cell
 def _(df_edges, pd):
     # Equivalence (same_*) edges: how many nodes they touch and the largest per-node fan-out.
-    # A clique of k nodes gives every node degree k-1; a capped star gives one hub of degree k-1 and leaves of 1.
+    # Each concept is a star: one hub of degree k-1 and k-1 leaves of degree 1, so max_degree is the largest concept.
     _rows = []
     for _etype in sorted(t for t in df_edges["edge_type"].dropna().unique() if str(t).startswith("same_")):
         _e = df_edges[df_edges["edge_type"] == _etype]
