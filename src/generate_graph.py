@@ -313,8 +313,14 @@ def export_graph_to_parquet(
     nodes_path = output_dir / f"{base_name}_nodes.parquet"
     edges_path = output_dir / f"{base_name}_edges.parquet"
 
-    export_nodes_to_parquet(graph, nodes_path, batch_size=batch_size)
-    export_edges_to_parquet(graph, edges_path, batch_size=batch_size)
+    # Write to temp files and rename, so an interrupted export never leaves a truncated Parquet file
+    # (a Parquet file without its footer cannot be opened by any reader).
+    nodes_tmp = nodes_path.with_name(nodes_path.name + ".tmp")
+    edges_tmp = edges_path.with_name(edges_path.name + ".tmp")
+    export_nodes_to_parquet(graph, nodes_tmp, batch_size=batch_size)
+    export_edges_to_parquet(graph, edges_tmp, batch_size=batch_size)
+    os.replace(nodes_tmp, nodes_path)
+    os.replace(edges_tmp, edges_path)
     return nodes_path, edges_path
 
 
@@ -337,6 +343,206 @@ def load_graph_from_parquet(nodes_path: Path, edges_path: Path) -> nx.Graph:
         graph.add_edge(source, target, **clean_attrs)
 
     return graph
+
+
+def build_batch_graph(
+    batchItems: Sequence[tuple[str, Mapping[str, Any]]],
+    trialRecordsByNct: Mapping[str, Mapping[str, Any]],
+    trialConditions: Sequence[tuple[str, str]],
+) -> tuple[nx.Graph, dict[str, dict[str, list[str]]]]:
+    """Builds the trial-scoped nodes/edges for one batch of trials (no cross-trial equivalence edges).
+
+    Also returns, per equivalence edge type, the batch's node ids grouped by concept key.
+    """
+    graph = nx.Graph()
+    nodesByKeyByType: dict[str, dict[str, list[str]]] = {
+        "same_condition": {},
+        "same_intervention": {},
+        "same_rxcui": {},
+        "same_class": {},
+    }
+    conditionsByNct = index_conditions_by_nct(trialConditions)
+
+    for nct, annotationData in batchItems:
+        attach_trial_node(graph, nct, trialRecordsByNct)
+        attach_condition_nodes_for_trial(
+            graph, nct, conditionsByNct.get(nct, []), nodesByKeyByType["same_condition"]
+        )
+        attach_intervention_hierarchy_for_trial(
+            graph,
+            nct,
+            annotationData.get("interventions", []),
+            nodesByKeyByType["same_intervention"],
+            nodesByKeyByType["same_rxcui"],
+            nodesByKeyByType["same_class"],
+        )
+    return graph, nodesByKeyByType
+
+
+def link_batch_to_hubs(
+    nodesByKeyByType: Mapping[str, Mapping[str, Sequence[str]]],
+    hubByConcept: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Star-links each concept's nodes to that concept's hub; returns the equivalence edge records.
+
+    The hub is the first node ever seen for the concept, possibly in an earlier batch that is already
+    on disk, so memory stays O(distinct concepts) however many trials share a concept.
+    """
+    records: list[dict[str, Any]] = []
+    for edgeType, nodesByKey in nodesByKeyByType.items():
+        for key, nodes in nodesByKey.items():
+            leaves = list(dict.fromkeys(nodes))
+            conceptKey = f"{edgeType}\x00{key}"
+            hub = hubByConcept.get(conceptKey)
+            if hub is None:
+                hub = leaves[0]
+                hubByConcept[conceptKey] = hub
+                leaves = leaves[1:]
+            for leaf in leaves:
+                records.append({"source": hub, "target": leaf, "edge_type": edgeType, "label": edgeType})
+    return records
+
+
+def write_rows_to_parquet(rows: Sequence[Mapping[str, Any]], path: Path) -> bool:
+    """Writes heterogeneous row dicts to Parquet via Arrow; returns False (writes nothing) for no rows.
+
+    Built column-wise instead of with pandas, which turns an all-None column into float64 NaN and so
+    makes parts irreconcilable with later batches where that column holds strings or structs.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not rows:
+        return False
+    columns: dict[str, list[Any]] = {}
+    for row in rows:
+        for key in row:
+            columns.setdefault(key, [])
+    for key, values in columns.items():
+        values.extend(row.get(key) for row in rows)
+    pq.write_table(pa.table(columns), path)
+    return True
+
+
+def merge_parquet_parts(partPaths: Sequence[Path], outPath: Path, emptyColumns: Sequence[str]) -> None:
+    """Concatenates Parquet part files into one file, one part in memory at a time.
+
+    Parts can disagree on schema (e.g. a nested field that is all-null in the first batch), so a unified
+    schema is computed from the part footers first. The output is written to a temp file and renamed,
+    so a killed job never leaves a truncated file at the final path.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tmpPath = outPath.with_name(outPath.name + ".tmp")
+    if tmpPath.exists():
+        tmpPath.unlink()
+
+    if not partPaths:
+        pd.DataFrame(columns=list(emptyColumns)).to_parquet(tmpPath, index=False)
+        os.replace(tmpPath, outPath)
+        return
+
+    unified = pa.unify_schemas([pq.read_schema(p) for p in partPaths], promote_options="permissive")
+    with pq.ParquetWriter(tmpPath, unified) as writer:
+        for part in partPaths:
+            table = pq.read_table(part)
+            if not table.schema.equals(unified):
+                try:
+                    columns = [
+                        table.column(f.name) if f.name in table.column_names else pa.nulls(table.num_rows, f.type)
+                        for f in unified
+                    ]
+                    table = pa.Table.from_arrays(columns, schema=pa.schema([f for f in unified])).cast(unified)
+                except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+                    table = pa.Table.from_pylist(table.to_pylist(), schema=unified)
+            writer.write_table(table)
+    os.replace(tmpPath, outPath)
+
+
+def stream_annotated_graph_to_parquet(
+    annotations_path: Path | str,
+    data_dir: Path,
+    output_dir: Path,
+    base_name: str = "aact_annotated_graph",
+    max_trials: Optional[int] = None,
+    batch_size: int = 5000,
+) -> Tuple[Path, Path]:
+    """Builds the annotated graph batch-by-batch straight to Parquet with bounded memory.
+
+    Peak memory is one batch of trials plus a hub index (one entry per distinct condition / intervention /
+    RxCUI / class). Cross-trial equivalence edges use a star per concept (first-seen node is the hub), which
+    equals assemble_annotated_graph(..., max_clique_size=1).
+    """
+    import shutil
+
+    nodesPath = output_dir / f"{base_name}_nodes.parquet"
+    edgesPath = output_dir / f"{base_name}_edges.parquet"
+    partsDir = output_dir / f".{base_name}_parts"
+    if partsDir.exists():
+        shutil.rmtree(partsDir)
+    partsDir.mkdir(parents=True)
+
+    browseFile = data_dir / "browse_conditions.txt"
+    rawCondFile = data_dir / "conditions.txt"
+
+    hubByConcept: dict[str, str] = {}
+    nodeParts: list[Path] = []
+    edgeParts: list[Path] = []
+    totalTrials = totalNodes = totalEdges = totalBatches = 0
+
+    def flush(batch: list[tuple[str, Mapping[str, Any]]]) -> None:
+        nonlocal totalTrials, totalNodes, totalEdges, totalBatches
+        ncts = [nct for nct, _ in batch]
+        records = extract_clinical_info(ncts, data_dir, include_criteria=False, include_descriptions=False)
+        conditions, _, _ = get_trial_conditions(set(ncts), browseFile, rawCondFile)
+
+        graph, nodesByKeyByType = build_batch_graph(batch, records, conditions)
+        equivalenceEdges = link_batch_to_hubs(nodesByKeyByType, hubByConcept)
+
+        nodeRows = [{"node_id": str(n), **d} for n, d in graph.nodes(data=True)]
+        edgeRows = [{"source": str(u), "target": str(v), **d} for u, v, d in graph.edges(data=True)]
+        edgeRows.extend(equivalenceEdges)
+
+        idx = totalBatches
+        nodePart = partsDir / f"nodes_{idx:05d}.parquet"
+        edgePart = partsDir / f"edges_{idx:05d}.parquet"
+        if write_rows_to_parquet(nodeRows, nodePart):
+            nodeParts.append(nodePart)
+        if write_rows_to_parquet(edgeRows, edgePart):
+            edgeParts.append(edgePart)
+
+        totalBatches += 1
+        totalTrials += len(batch)
+        totalNodes += len(nodeRows)
+        totalEdges += len(edgeRows)
+        logger.info(
+            f"Batch {idx + 1}: +{len(batch)} trials | total trials={totalTrials:,} nodes={totalNodes:,} "
+            f"edges={totalEdges:,} | concepts tracked={len(hubByConcept):,} | {format_memory_notice()}"
+        )
+
+    batch: list[tuple[str, Mapping[str, Any]]] = []
+    annotated = 0
+    for nct, data in stream_annotations_from_file(annotations_path):
+        if not data.get("interventions"):
+            continue  # drugless trials are not part of the annotated graph
+        batch.append((nct, data))
+        annotated += 1
+        if len(batch) >= batch_size:
+            flush(batch)
+            batch = []
+            gc.collect()
+        if max_trials is not None and annotated >= max_trials:
+            break
+    if batch:
+        flush(batch)
+    del batch
+
+    logger.info("Merging batch parts into final Parquet files...")
+    merge_parquet_parts(nodeParts, nodesPath, ["node_id"])
+    merge_parquet_parts(edgeParts, edgesPath, ["source", "target"])
+    shutil.rmtree(partsDir, ignore_errors=True)
+    return nodesPath, edgesPath
 
 
 def configure_logging(to_log: bool, output_dir: Path) -> None:
@@ -753,6 +959,8 @@ def generate_graph(
     hasResults: bool = False,
     annotations_path: Optional[Path | str] = None,
     max_clique_size: Optional[int] = None,
+    in_memory: bool = False,
+    batch_size: int = 5000,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
@@ -760,6 +968,10 @@ def generate_graph(
     RxClasses (DISEASE, MoA, PE) and cross-trial equivalence edges (same_condition, same_intervention,
     same_rxcui, same_class).
     If annotations_path is omitted, builds the tripartite trial-drug-condition graph.
+
+    With annotations_path and toExport, the graph is streamed to Parquet in batches of batch_size trials
+    with bounded memory (see stream_annotated_graph_to_parquet) and an empty graph carrying the output
+    paths in graph.graph is returned. Pass in_memory=True to build the whole NetworkX graph instead.
     """
     load_dotenv(find_dotenv())
 
@@ -795,6 +1007,20 @@ def generate_graph(
         ann_path = Path(annotations_path).expanduser().resolve()
         if not ann_path.is_file():
             raise FileNotFoundError(f"Annotations file not found: {ann_path}")
+
+        if toExport and not in_memory:
+            logger.info(
+                f"Streaming annotated graph to Parquet in batches of {batch_size} trials "
+                f"(star topology for cross-trial equivalence edges; max_clique_size is not used)..."
+            )
+            nodes_p, edges_p = stream_annotated_graph_to_parquet(
+                ann_path, data_dir, output_dir, "aact_annotated_graph", max_trials=n, batch_size=batch_size
+            )
+            logger.info(f"Saved annotated graph Parquet tables to: {nodes_p} and {edges_p} | {format_memory_notice()}")
+            empty = nx.Graph()
+            empty.graph["nodes_path"] = str(nodes_p)
+            empty.graph["edges_path"] = str(edges_p)
+            return empty
 
         memNotice = format_memory_notice()
         logger.info(f"Scanning target trial NCT IDs from: {ann_path} {memNotice}")
@@ -970,6 +1196,20 @@ if __name__ == "__main__":
         help="Maximum clique size for cross-trial equivalence edges (prevents quadratic edge explosion on hubs)",
     )
 
+    parser.add_argument(
+        "--in_memory",
+        action="store_true",
+        dest="in_memory",
+        help="Build the whole annotated graph in RAM instead of streaming to Parquet (needs lots of memory; use with --max_clique_size)",
+    )
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=5000,
+        dest="batch_size",
+        help="Trials per batch when streaming the annotated graph to Parquet (default: 5000)",
+    )
+
     args = parser.parse_args()
 
     generate_graph(
@@ -983,4 +1223,6 @@ if __name__ == "__main__":
         hasResults=args.has_results,
         annotations_path=args.annotations_path,
         max_clique_size=args.max_clique_size,
+        in_memory=args.in_memory,
+        batch_size=args.batch_size,
     )
