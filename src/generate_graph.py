@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import re
 import sys
+from collections import Counter
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
 from datetime import datetime
 from dotenv import load_dotenv, find_dotenv
@@ -22,6 +23,15 @@ try:
         get_trial_interventions,
     )
     from rxnav import getApproximateMatch
+    from runlog import (
+        RunLog,
+        TimedIterator,
+        approx_collection_mb,
+        collect_garbage,
+        describe_graph,
+        file_size_mb,
+        memory_snapshot,
+    )
 except ModuleNotFoundError:
     from src.read_aact import sample_trials
     from src.clinical_trial import (
@@ -30,6 +40,15 @@ except ModuleNotFoundError:
         get_trial_interventions,
     )
     from src.rxnav import getApproximateMatch
+    from src.runlog import (
+        RunLog,
+        TimedIterator,
+        approx_collection_mb,
+        collect_garbage,
+        describe_graph,
+        file_size_mb,
+        memory_snapshot,
+    )
 
 # TODO: Figure out what to do with COMBINATION_PRODUCT
 CANDIDATE_DRUG_TYPES = frozenset(
@@ -44,12 +63,8 @@ CANDIDATE_DRUG_TYPES = frozenset(
 
 
 def get_memory_usage_mb() -> Optional[float]:
-    """Returns current process RSS memory in megabytes if psutil is available."""
-    try:
-        import psutil
-        return psutil.Process().memory_info().rss / (1024 * 1024)
-    except Exception:
-        return None
+    """Returns current process RSS in megabytes (psutil if installed, else /proc), or None if unknown."""
+    return memory_snapshot().get("rss_mb")
 
 
 def format_memory_notice(prefix: str = "Memory RSS") -> str:
@@ -71,6 +86,7 @@ def stream_annotations_from_file(
     # Use ijson if installed for fast streaming
     try:
         import ijson
+        logger.info(f"Annotation parser: ijson {getattr(ijson, '__version__', '?')} (backend: {getattr(ijson, 'backend', '?')})")
         count = 0
         with open(path, "rb") as f:
             for k, v in ijson.kvitems(f, ""):
@@ -80,7 +96,7 @@ def stream_annotations_from_file(
                     return
         return
     except ImportError:
-        pass
+        logger.warning("Annotation parser: ijson not installed, using the slower pure-Python fallback decoder (pip install ijson)")
 
     decoder = json.JSONDecoder()
     count = 0
@@ -348,24 +364,26 @@ def build_batch_graph(
     batchItems: Sequence[tuple[str, Mapping[str, Any]]],
     trialRecordsByNct: Mapping[str, Mapping[str, Any]],
     trialConditions: Sequence[tuple[str, str]],
-) -> tuple[nx.Graph, dict[str, dict[str, list[str]]]]:
-    """Builds the trial-scoped nodes/edges for one batch of trials (no cross-trial equivalence edges).
+    knownSharedNodes: set[str],
+) -> tuple[nx.Graph, dict[str, dict[str, list[str]]], list[dict[str, Any]]]:
+    """Builds the nodes/edges for one batch of trials (no cross-trial equivalence edges yet).
 
-    Also returns, per equivalence edge type, the batch's node ids grouped by concept key.
+    Returns the batch graph, the batch's node ids grouped by equivalence key per edge type, and edges
+    to shared condition nodes that an earlier batch already wrote. knownSharedNodes is updated in place.
     """
     graph = nx.Graph()
     nodesByKeyByType: dict[str, dict[str, list[str]]] = {
-        "same_condition": {},
         "same_intervention": {},
         "same_rxcui": {},
         "same_class": {},
     }
+    extraEdges: list[dict[str, Any]] = []
     conditionsByNct = index_conditions_by_nct(trialConditions)
 
     for nct, annotationData in batchItems:
         attach_trial_node(graph, nct, trialRecordsByNct)
         attach_condition_nodes_for_trial(
-            graph, nct, conditionsByNct.get(nct, []), nodesByKeyByType["same_condition"]
+            graph, nct, conditionsByNct.get(nct, []), knownSharedNodes, extraEdges
         )
         attach_intervention_hierarchy_for_trial(
             graph,
@@ -375,12 +393,13 @@ def build_batch_graph(
             nodesByKeyByType["same_rxcui"],
             nodesByKeyByType["same_class"],
         )
-    return graph, nodesByKeyByType
+    return graph, nodesByKeyByType, extraEdges
 
 
 def link_batch_to_hubs(
     nodesByKeyByType: Mapping[str, Mapping[str, Sequence[str]]],
     hubByConcept: dict[str, str],
+    conceptCounts: Optional[dict[str, int]] = None,
 ) -> list[dict[str, Any]]:
     """Star-links each concept's nodes to that concept's hub; returns the equivalence edge records.
 
@@ -392,6 +411,8 @@ def link_batch_to_hubs(
         for key, nodes in nodesByKey.items():
             leaves = list(dict.fromkeys(nodes))
             conceptKey = f"{edgeType}\x00{key}"
+            if conceptCounts is not None:
+                conceptCounts[conceptKey] = conceptCounts.get(conceptKey, 0) + len(leaves)
             hub = hubByConcept.get(conceptKey)
             if hub is None:
                 hub = leaves[0]
@@ -466,15 +487,20 @@ def stream_annotated_graph_to_parquet(
     base_name: str = "aact_annotated_graph",
     max_trials: Optional[int] = None,
     batch_size: int = 5000,
+    runlog: Optional[RunLog] = None,
 ) -> Tuple[Path, Path]:
     """Builds the annotated graph batch-by-batch straight to Parquet with bounded memory.
 
-    Peak memory is one batch of trials plus a hub index (one entry per distinct condition / intervention /
-    RxCUI / class). Cross-trial equivalence edges use a star per concept (first-seen node is the hub), which
-    equals assemble_annotated_graph(...).
+    Peak memory is one batch of trials plus two small indexes: the shared condition nodes already written
+    and a hub per equivalence concept (intervention / RxCUI / class). Cross-trial equivalence edges use a
+    star per concept (first-seen node is the hub), which equals assemble_annotated_graph(...).
+
+    With an enabled RunLog every batch logs a per-phase time / memory breakdown, so the step that uses
+    the memory is visible (see runlog.py).
     """
     import shutil
 
+    runlog = runlog or RunLog(enabled=False)
     nodesPath = output_dir / f"{base_name}_nodes.parquet"
     edgesPath = output_dir / f"{base_name}_edges.parquet"
     partsDir = output_dir / f".{base_name}_parts"
@@ -486,65 +512,147 @@ def stream_annotated_graph_to_parquet(
     rawCondFile = data_dir / "conditions.txt"
 
     hubByConcept: dict[str, str] = {}
+    knownSharedNodes: set[str] = set()
+    conceptCounts: Optional[dict[str, int]] = {} if runlog.enabled else None
     nodeParts: list[Path] = []
     edgeParts: list[Path] = []
-    totalTrials = totalNodes = totalEdges = totalBatches = 0
+    totalTrials = totalNodes = totalEdges = totalBatches = skippedDrugless = 0
+    totalNodeTypes: Counter = Counter()
+    totalEdgeTypes: Counter = Counter()
+    reader = TimedIterator(stream_annotations_from_file(annotations_path))
+
+    def phase_str(info: Mapping[str, float]) -> str:
+        return f"{info['seconds']:.1f}s({info['rss_delta_mb']:+,.0f}MB)"
+
+    def log_top_concepts(top_n: int = 10) -> None:
+        if not conceptCounts:
+            return
+        biggest = sorted(conceptCounts.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
+        logger.info(
+            "Largest equivalence concepts (nodes linked to one hub): "
+            + "; ".join(f"{k.replace(chr(0), ' / ')}={v:,}" for k, v in biggest)
+        )
 
     def flush(batch: list[tuple[str, Mapping[str, Any]]]) -> None:
         nonlocal totalTrials, totalNodes, totalEdges, totalBatches
+        batchNo = totalBatches + 1
         ncts = [nct for nct, _ in batch]
-        records = extract_clinical_info(ncts, data_dir, include_criteria=False, include_descriptions=False)
-        conditions, _, _ = get_trial_conditions(set(ncts), browseFile, rawCondFile)
+        readSeconds = reader.take_seconds()
+        logger.debug(f"Batch {batchNo}: starting with {len(batch)} trials ({ncts[0]} .. {ncts[-1]})")
 
-        graph, nodesByKeyByType = build_batch_graph(batch, records, conditions)
-        equivalenceEdges = link_batch_to_hubs(nodesByKeyByType, hubByConcept)
+        with runlog.phase("hydrate trial records") as phHydrate:
+            records = extract_clinical_info(ncts, data_dir, include_criteria=False, include_descriptions=False)
+        with runlog.phase("extract conditions") as phCond:
+            conditions, _, _ = get_trial_conditions(set(ncts), browseFile, rawCondFile)
+        with runlog.phase("build batch graph") as phBuild:
+            graph, nodesByKeyByType, sharedConditionEdges = build_batch_graph(
+                batch, records, conditions, knownSharedNodes
+            )
+        with runlog.phase("link equivalence hubs") as phLink:
+            equivalenceEdges = link_batch_to_hubs(nodesByKeyByType, hubByConcept, conceptCounts)
+        with runlog.phase("serialize rows") as phRows:
+            nodeRows = [{"node_id": str(n), **d} for n, d in graph.nodes(data=True)]
+            edgeRows = [{"source": str(u), "target": str(v), **d} for u, v, d in graph.edges(data=True)]
+            edgeRows.extend(sharedConditionEdges)
+            edgeRows.extend(equivalenceEdges)
 
-        nodeRows = [{"node_id": str(n), **d} for n, d in graph.nodes(data=True)]
-        edgeRows = [{"source": str(u), "target": str(v), **d} for u, v, d in graph.edges(data=True)]
-        edgeRows.extend(equivalenceEdges)
+        nodeTypes: Counter = Counter()
+        edgeTypes: Counter = Counter()
+        if runlog.enabled:
+            nodeTypes.update(r.get("node_type", "?") for r in nodeRows)
+            edgeTypes.update(r.get("edge_type", "?") for r in edgeRows)
+            totalNodeTypes.update(nodeTypes)
+            totalEdgeTypes.update(edgeTypes)
+        nHydrated, nConditionRows = len(records), len(conditions)
 
         idx = totalBatches
         nodePart = partsDir / f"nodes_{idx:05d}.parquet"
         edgePart = partsDir / f"edges_{idx:05d}.parquet"
-        if write_rows_to_parquet(nodeRows, nodePart):
-            nodeParts.append(nodePart)
-        if write_rows_to_parquet(edgeRows, edgePart):
-            edgeParts.append(edgePart)
+        with runlog.phase("write parquet parts") as phWrite:
+            if write_rows_to_parquet(nodeRows, nodePart):
+                nodeParts.append(nodePart)
+            if write_rows_to_parquet(edgeRows, edgePart):
+                edgeParts.append(edgePart)
 
         totalBatches += 1
         totalTrials += len(batch)
         totalNodes += len(nodeRows)
         totalEdges += len(edgeRows)
-        logger.info(
-            f"Batch {idx + 1}: +{len(batch)} trials | total trials={totalTrials:,} nodes={totalNodes:,} "
-            f"edges={totalEdges:,} | concepts tracked={len(hubByConcept):,} | {format_memory_notice()}"
-        )
+
+        if runlog.enabled:
+            logger.info(
+                f"Batch {batchNo}: +{len(batch)} trials (total {totalTrials:,}; read {reader.items:,} annotations, "
+                f"{skippedDrugless:,} drugless skipped) | time/RSS-delta: read_annotations={readSeconds:.1f}s "
+                f"hydrate={phase_str(phHydrate)} conditions={phase_str(phCond)} build={phase_str(phBuild)} "
+                f"link={phase_str(phLink)} serialize={phase_str(phRows)} write={phase_str(phWrite)}"
+            )
+            logger.info(
+                f"Batch {batchNo}: nodes={len(nodeRows):,} edges={len(edgeRows):,} "
+                f"(shared-condition edges={len(sharedConditionEdges):,}, equivalence edges={len(equivalenceEdges):,}) | "
+                f"cumulative nodes={totalNodes:,} edges={totalEdges:,} | hydrated records={nHydrated:,} "
+                f"condition rows={nConditionRows:,} | parts on disk: nodes={file_size_mb(nodePart) or 0:,.1f}MB "
+                f"edges={file_size_mb(edgePart) or 0:,.1f}MB"
+            )
+            logger.debug(f"Batch {batchNo}: node types={dict(nodeTypes)} edge types={dict(edgeTypes)}")
+            logger.info(
+                f"Batch {batchNo}: in-memory indexes: hub index {len(hubByConcept):,} concepts "
+                f"(~{approx_collection_mb(hubByConcept):,.0f}MB), shared condition nodes {len(knownSharedNodes):,} "
+                f"(~{approx_collection_mb(knownSharedNodes):,.0f}MB) | {format_memory_notice()}"
+            )
+            runlog.trace_top(f"batch {batchNo}")
+            if batchNo % 10 == 0:
+                log_top_concepts()
 
     batch: list[tuple[str, Mapping[str, Any]]] = []
     annotated = 0
-    for nct, data in stream_annotations_from_file(annotations_path):
+    for nct, data in reader:
         if not data.get("interventions"):
+            skippedDrugless += 1
             continue  # drugless trials are not part of the annotated graph
         batch.append((nct, data))
         annotated += 1
         if len(batch) >= batch_size:
             flush(batch)
             batch = []
-            gc.collect()
+            collect_garbage(runlog, "gc.collect")
         if max_trials is not None and annotated >= max_trials:
             break
     if batch:
         flush(batch)
     del batch
+    collect_garbage(runlog, "gc.collect")
+
+    if runlog.enabled:
+        logger.info(
+            f"Finished reading annotations: {reader.items:,} read in {reader.total_seconds:,.0f}s, "
+            f"{annotated:,} annotated trials used, {skippedDrugless:,} drugless skipped"
+        )
+        logger.info(f"Totals before merge: {totalBatches} batches | node types={dict(totalNodeTypes)}")
+        logger.info(f"Totals before merge: edge types={dict(totalEdgeTypes)}")
+        log_top_concepts()
 
     logger.info("Merging batch parts into final Parquet files...")
-    merge_parquet_parts(nodeParts, nodesPath, ["node_id"])
-    merge_parquet_parts(edgeParts, edgesPath, ["source", "target"])
+    with runlog.phase("merge nodes parquet"):
+        merge_parquet_parts(nodeParts, nodesPath, ["node_id"])
+    with runlog.phase("merge edges parquet"):
+        merge_parquet_parts(edgeParts, edgesPath, ["source", "target"])
     shutil.rmtree(partsDir, ignore_errors=True)
+
+    if runlog.enabled:
+        try:
+            import pyarrow.parquet as pq
+
+            logger.info(
+                f"Final nodes file: {nodesPath} ({file_size_mb(nodesPath) or 0:,.1f}MB, "
+                f"{pq.ParquetFile(nodesPath).metadata.num_rows:,} rows) | edges file: {edgesPath} "
+                f"({file_size_mb(edgesPath) or 0:,.1f}MB, {pq.ParquetFile(edgesPath).metadata.num_rows:,} rows)"
+            )
+        except Exception as exc:
+            logger.debug(f"could not read final parquet metadata: {exc!r}")
     return nodesPath, edgesPath
 
 
-def configure_logging(to_log: bool, output_dir: Path) -> None:
+def configure_logging(to_log: bool, output_dir: Path) -> Optional[Path]:
     """Configures Loguru handlers based on to_log parameter.
 
     If to_log is False, all handlers are removed so no logs are emitted.
@@ -559,8 +667,10 @@ def configure_logging(to_log: bool, output_dir: Path) -> None:
         log_path,
         level="DEBUG",
         format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}",
-        encoding="utf-8",
+        encoding="utf-8",  # default sink is thread-safe and line-buffered, so lines survive a SIGKILL
     )
+    print(f"Logging to: {log_path}", flush=True)
+    return log_path
 
 
 def format_candidate_summary(candidate: Mapping[str, Any]) -> str:
@@ -681,6 +791,35 @@ def add_cross_trial_equivalence_edges(
             graph.add_edge(hubNode, leafNode, edge_type=edgeType, label=edgeType)
 
 
+# Class type of each rela (DISEASE / MoA / PE tree). Two classes may only be linked when their relas
+# belong to the same class type, e.g. may_treat and may_diagnose (DISEASE) but not may_treat and CI_MoA.
+CLASS_TYPE_BY_RELA: dict[str, str] = {
+    "ci_with": "DISEASE",
+    "induces": "DISEASE",
+    "may_diagnose": "DISEASE",
+    "may_prevent": "DISEASE",
+    "may_treat": "DISEASE",
+    "ci_moa": "MOA",
+    "has_moa": "MOA",
+    "ci_pe": "PE",
+    "has_pe": "PE",
+}
+CLASS_LINK_MIN_SCORE = 0.5  # both RxCUI -> class scores must be strictly above this
+
+
+def class_equivalence_key(classType: str, rela: str, className: str, score: float) -> Optional[str]:
+    """Key under which class nodes of different trials are linked, or None if this class must not be linked.
+
+    Linked when: (1) the RxCUI -> class score is above CLASS_LINK_MIN_SCORE, (2) the class names match
+    (case-insensitive) and (3) the relas belong to the same class type.
+    """
+    name = className.strip().lower()
+    if score <= CLASS_LINK_MIN_SCORE or not name:
+        return None
+    classTypeGroup = CLASS_TYPE_BY_RELA.get(rela.strip().lower(), classType.strip().upper())
+    return f"{classTypeGroup}|{name}"
+
+
 def index_conditions_by_nct(trialConditions: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
     """Groups trial conditions by NCT ID."""
     conditionsByNct: dict[str, list[str]] = {}
@@ -706,22 +845,35 @@ def attach_condition_nodes_for_trial(
     graph: nx.Graph,
     nct: str,
     conditions: Sequence[str],
-    condNodesByKey: dict[str, list[str]],
+    knownSharedNodes: Optional[set[str]] = None,
+    extraEdges: Optional[list[dict[str, Any]]] = None,
 ) -> None:
-    """Attaches trial-scoped condition nodes and records their equivalence keys."""
+    """Links a trial to its condition nodes. Condition nodes are SHARED: one node per condition name.
+
+    So trial A and trial B with the same condition give trial A -> condition <- trial B, with no
+    equivalence edge. When building in batches, knownSharedNodes holds the condition nodes already
+    written by earlier batches; edges to those go to extraEdges because the node is not in this
+    batch's graph (adding the edge to the graph would create an attribute-less duplicate node).
+    """
+    seenKeys: set[str] = set()
     for cleanCond in conditions:
         condKey = cleanCond.lower()
-        nodeId = f"cond_{nct}_{condKey}"
-        if not graph.has_node(nodeId):
-            graph.add_node(
-                nodeId,
-                node_type="condition",
-                label=cleanCond,
-                condition=cleanCond,
-                nct_id=nct,
+        if condKey in seenKeys:
+            continue
+        seenKeys.add(condKey)
+
+        nodeId = f"cond_{condKey}"
+        if graph.has_node(nodeId):
+            graph.add_edge(nct, nodeId, edge_type="has_condition", label="has_condition")
+        elif knownSharedNodes is not None and nodeId in knownSharedNodes and extraEdges is not None:
+            extraEdges.append(
+                {"source": nct, "target": nodeId, "edge_type": "has_condition", "label": "has_condition"}
             )
-        graph.add_edge(nct, nodeId, edge_type="has_condition", label="has_condition")
-        condNodesByKey.setdefault(condKey, []).append(nodeId)
+        else:
+            graph.add_node(nodeId, node_type="condition", label=cleanCond, condition=cleanCond)
+            graph.add_edge(nct, nodeId, edge_type="has_condition", label="has_condition")
+            if knownSharedNodes is not None:
+                knownSharedNodes.add(nodeId)
 
 
 def attach_intervention_hierarchy_for_trial(
@@ -796,8 +948,9 @@ def attach_intervention_hierarchy_for_trial(
                     rela=rela,
                     nct_id=nct,
                 )
-            # Equivalence key includes rela so "may_treat X" never links to "CI_with X".
-            classNodesByKey.setdefault(f"{classId}|{relaKey}", []).append(classNodeId)
+            equivalenceKey = class_equivalence_key(classType, rela, className, score)
+            if equivalenceKey is not None:
+                classNodesByKey.setdefault(equivalenceKey, []).append(classNodeId)
 
             graph.add_edge(
                 rxNodeId,
@@ -818,14 +971,16 @@ def assemble_annotated_graph(
     annotationsByNct: Mapping[str, Mapping[str, Any]] | Iterable[tuple[str, Mapping[str, Any]]],
     include_unannotated: bool = False,
 ) -> nx.Graph:
-    """Assembles an undirected trial-scoped NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges.
+    """Assembles an undirected NetworkX graph with Jev-scored RxClasses and cross-trial equivalence edges.
+
+    Conditions are shared nodes. Interventions, RxCUIs and RxClasses are trial-scoped copies linked across
+    trials by same_intervention / same_rxcui / same_class edges (same_class only under class_equivalence_key).
 
     Trials with no matched drug (annotations record them as {"interventions": []}) are left out
     unless include_unannotated is True; otherwise they enter the graph with only condition nodes.
     """
     graph = nx.Graph()
 
-    condNodesByKey: dict[str, list[str]] = {}
     intNodesByKey: dict[str, list[str]] = {}
     rxNodesByKey: dict[str, list[str]] = {}
     classNodesByKey: dict[str, list[str]] = {}
@@ -850,7 +1005,7 @@ def assemble_annotated_graph(
 
         attach_trial_node(graph, nct, trialRecordsByNct)
         trialConditionsList = conditionsByNct.get(nct, [])
-        attach_condition_nodes_for_trial(graph, nct, trialConditionsList, condNodesByKey)
+        attach_condition_nodes_for_trial(graph, nct, trialConditionsList)
 
         interventions = annotationData.get("interventions", [])
         attach_intervention_hierarchy_for_trial(
@@ -868,10 +1023,9 @@ def assemble_annotated_graph(
         if nct not in processedNcts:
             attach_trial_node(graph, nct, trialRecordsByNct)
             trialConditionsList = conditionsByNct.get(nct, [])
-            attach_condition_nodes_for_trial(graph, nct, trialConditionsList, condNodesByKey)
+            attach_condition_nodes_for_trial(graph, nct, trialConditionsList)
 
     # Cross-trial equivalence edges (connecting unmerged instances)
-    add_cross_trial_equivalence_edges(graph, condNodesByKey, "same_condition")
     add_cross_trial_equivalence_edges(graph, intNodesByKey, "same_intervention")
     add_cross_trial_equivalence_edges(graph, rxNodesByKey, "same_rxcui")
     add_cross_trial_equivalence_edges(graph, classNodesByKey, "same_class")
@@ -924,7 +1078,7 @@ def assemble_graph(
     return graph
 
 
-def generate_graph(
+def _generate_graph(
     n: Optional[int] = None,
     study_types: tuple[str, ...] = ("INTERVENTIONAL",),
     statuses: Optional[tuple[str, ...]] = ("COMPLETED",),
@@ -936,12 +1090,13 @@ def generate_graph(
     annotations_path: Optional[Path | str] = None,
     in_memory: bool = False,
     batch_size: int = 5000,
+    runlog: Optional[RunLog] = None,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
 
-    If annotations_path is specified, builds an undirected trial-scoped graph with Jev-scored
-    RxClasses (DISEASE, MoA, PE) and cross-trial equivalence edges (same_condition, same_intervention,
-    same_rxcui, same_class).
+    If annotations_path is specified, builds an undirected graph with Jev-scored RxClasses
+    (DISEASE, MoA, PE): shared condition nodes, trial-scoped intervention / RxCUI / RxClass nodes, and
+    cross-trial equivalence edges (same_intervention, same_rxcui, same_class).
     If annotations_path is omitted, builds the tripartite trial-drug-condition graph.
 
     With annotations_path and toExport, the graph is streamed to Parquet in batches of batch_size trials
@@ -973,6 +1128,16 @@ def generate_graph(
 
     configure_logging(toLog, output_dir)
     rng = random.Random(seed)
+    runlog = runlog or RunLog(enabled=False)
+    runlog.start(
+        config={
+            "n": n, "annotations_path": str(annotations_path) if annotations_path else None,
+            "export": toExport, "in_memory": in_memory, "batch_size": batch_size, "seed": seed,
+            "output_dir": str(output_dir), "study_types": study_types, "statuses": statuses,
+        },
+        data_dir=data_dir,
+        extra_files={"annotations file": Path(annotations_path).expanduser()} if annotations_path else {},
+    )
 
     browse_file = data_dir / "browse_conditions.txt"
     raw_cond_file = data_dir / "conditions.txt"
@@ -989,7 +1154,8 @@ def generate_graph(
                 f"(star topology for cross-trial equivalence edges)..."
             )
             nodes_p, edges_p = stream_annotated_graph_to_parquet(
-                ann_path, data_dir, output_dir, "aact_annotated_graph", max_trials=n, batch_size=batch_size
+                ann_path, data_dir, output_dir, "aact_annotated_graph", max_trials=n, batch_size=batch_size,
+                runlog=runlog,
             )
             logger.info(f"Saved annotated graph Parquet tables to: {nodes_p} and {edges_p} | {format_memory_notice()}")
             empty = nx.Graph()
@@ -999,34 +1165,39 @@ def generate_graph(
 
         memNotice = format_memory_notice()
         logger.info(f"Scanning target trial NCT IDs from: {ann_path} {memNotice}")
-        target_ncts = scan_annotated_ncts(ann_path, max_trials=n)
+        with runlog.phase("scan target NCT IDs"):
+            target_ncts = scan_annotated_ncts(ann_path, max_trials=n)
         logger.info(f"Target trials identified: {len(target_ncts)} | {format_memory_notice()}")
 
         # Hydrate trial records without heavy text columns (detailed descriptions & criteria) to preserve memory
         logger.info(f"Hydrating clinical records for {len(target_ncts)} trials...")
-        trial_records = extract_clinical_info(target_ncts, data_dir, include_criteria=False, include_descriptions=False)
-        logger.info(f"Hydrated clinical records. {format_memory_notice()}")
+        with runlog.phase("hydrate trial records"):
+            trial_records = extract_clinical_info(target_ncts, data_dir, include_criteria=False, include_descriptions=False)
+        logger.info(f"Hydrated clinical records ({len(trial_records):,}; ~{approx_collection_mb(trial_records):,.0f}MB shallow). {format_memory_notice()}")
 
         # Extract conditions for target trials
         logger.info("Extracting conditions for target trials...")
-        trial_conditions, _, _ = get_trial_conditions(
-            set(target_ncts), browse_file, raw_cond_file
-        )
-        logger.info(f"Extracted conditions. {format_memory_notice()}")
+        with runlog.phase("extract conditions"):
+            trial_conditions, _, _ = get_trial_conditions(
+                set(target_ncts), browse_file, raw_cond_file
+            )
+        logger.info(f"Extracted {len(trial_conditions):,} condition rows. {format_memory_notice()}")
 
         logger.info("Assembling annotated trial-scoped NetworkX graph via streamed annotations...")
         annotation_stream = stream_annotations_from_file(ann_path, max_trials=n)
-        graph = assemble_annotated_graph(
-            targetNcts=target_ncts,
-            trialRecordsByNct=trial_records,
-            trialConditions=trial_conditions,
-            annotationsByNct=annotation_stream,
-        )
+        with runlog.phase("assemble annotated graph"):
+            graph = assemble_annotated_graph(
+                targetNcts=target_ncts,
+                trialRecordsByNct=trial_records,
+                trialConditions=trial_conditions,
+                annotationsByNct=annotation_stream,
+            )
+        logger.info(f"Assembled graph: {describe_graph(graph)}")
 
         # Release intermediate extraction tables to free memory
         del trial_records
         del trial_conditions
-        gc.collect()
+        collect_garbage(runlog, "gc.collect")
 
         logger.info(
             f"Annotated Graph Summary: Total Nodes: {graph.number_of_nodes():,} | Total Edges: {graph.number_of_edges():,} | {format_memory_notice()}"
@@ -1034,7 +1205,8 @@ def generate_graph(
 
         if toExport:
             logger.info("Exporting annotated graph to Parquet in streaming batches...")
-            nodes_p, edges_p = export_graph_to_parquet(graph, output_dir, "aact_annotated_graph")
+            with runlog.phase("export parquet"):
+                nodes_p, edges_p = export_graph_to_parquet(graph, output_dir, "aact_annotated_graph")
             logger.info(f"Saved annotated graph Parquet tables to: {nodes_p} and {edges_p} | {format_memory_notice()}")
 
         return graph
@@ -1094,6 +1266,49 @@ def generate_graph(
         logger.info(f"Saved graph Parquet tables to: {nodes_p} and {edges_p}")
 
     return graph
+
+
+def generate_graph(
+    n: Optional[int] = None,
+    study_types: tuple[str, ...] = ("INTERVENTIONAL",),
+    statuses: Optional[tuple[str, ...]] = ("COMPLETED",),
+    random_seed: Optional[int] = None,
+    max_entries: int = 10,
+    toExport: bool = False,
+    toLog: bool = False,
+    hasResults: bool = False,
+    annotations_path: Optional[Path | str] = None,
+    in_memory: bool = False,
+    batch_size: int = 5000,
+    log_interval: float = 30.0,
+    memory_limit_gb: Optional[float] = None,
+    trace_memory: bool = False,
+) -> nx.Graph:
+    """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
+
+    See _generate_graph for the graph designs. With toLog the run writes a timestamped .log file into the
+    output directory: environment and memory limits, per-phase time and memory for every batch, a heartbeat
+    every log_interval seconds (current phase, RSS, system / cgroup memory), warnings at 70/80/90/95% of
+    the memory limit (memory_limit_gb, default: cgroup or machine limit), which phase raised the peak, the
+    largest equivalence concepts, and a final summary. trace_memory adds tracemalloc allocation sites (slow).
+    """
+    runlog = RunLog(
+        enabled=toLog,
+        interval_s=log_interval,
+        memory_limit_mb=memory_limit_gb * 1024 if memory_limit_gb else None,
+        trace_memory=trace_memory,
+    )
+    try:
+        return _generate_graph(
+            n=n, study_types=study_types, statuses=statuses, random_seed=random_seed,
+            max_entries=max_entries, toExport=toExport, toLog=toLog, hasResults=hasResults,
+            annotations_path=annotations_path, in_memory=in_memory, batch_size=batch_size, runlog=runlog,
+        )
+    except BaseException as exc:
+        runlog.log_failure(exc)
+        raise
+    finally:
+        runlog.stop()
 
 
 if __name__ == "__main__":
@@ -1172,6 +1387,27 @@ if __name__ == "__main__":
         help="Trials per batch when streaming the annotated graph to Parquet (default: 5000)",
     )
 
+    parser.add_argument(
+        "--log_interval",
+        type=float,
+        default=30.0,
+        dest="log_interval",
+        help="With --log: seconds between memory heartbeat lines (default: 30)",
+    )
+    parser.add_argument(
+        "--memory_limit_gb",
+        type=float,
+        default=None,
+        dest="memory_limit_gb",
+        help="With --log: memory limit of the job in GB for the 70/80/90/95%% warnings (default: cgroup/machine limit)",
+    )
+    parser.add_argument(
+        "--trace_memory",
+        action="store_true",
+        dest="trace_memory",
+        help="With --log: also log the top Python allocation sites per batch via tracemalloc (slows the run ~2x)",
+    )
+
     args = parser.parse_args()
 
     generate_graph(
@@ -1186,4 +1422,7 @@ if __name__ == "__main__":
         annotations_path=args.annotations_path,
         in_memory=args.in_memory,
         batch_size=args.batch_size,
+        log_interval=args.log_interval,
+        memory_limit_gb=args.memory_limit_gb,
+        trace_memory=args.trace_memory,
     )

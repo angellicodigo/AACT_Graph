@@ -261,6 +261,7 @@ def _(df_nodes, pd, trial_condition, trial_intervention, trial_rxcui_direct):
 def _(df_edges, pd):
     # Equivalence (same_*) edges: how many nodes they touch and the largest per-node fan-out.
     # Each concept is a star: one hub of degree k-1 and k-1 leaves of degree 1, so max_degree is the largest concept.
+    # Condition nodes are shared (no same_condition edges); same_class edges only join classes scoring above 0.5.
     _rows = []
     for _etype in sorted(t for t in df_edges["edge_type"].dropna().unique() if str(t).startswith("same_")):
         _e = df_edges[df_edges["edge_type"] == _etype]
@@ -332,8 +333,9 @@ def _(class_edges, np, pd):
 
 
 @app.cell
-def _(df_nodes, pd):
-    # Most common entities. Annotated-graph nodes are trial-scoped, so count distinct trials (nct_id), not nodes.
+def _(df_nodes, pd, trial_condition):
+    # Most common entities. Condition nodes are shared, so count the trials linked to each one;
+    # the other entity nodes are trial-scoped, so count distinct trials (nct_id).
     def top_entities(node_type: str, key_cols: list, n: int = 15) -> pd.DataFrame:
         _d = df_nodes[df_nodes["node_type"] == node_type]
         _keys = [c for c in key_cols if c in _d.columns]
@@ -345,7 +347,13 @@ def _(df_nodes, pd):
             .sort_values(ascending=False).head(n).rename("trials").reset_index()
         )
 
-    df_top_conditions = top_entities("condition", ["label"])
+    _cond_label = df_nodes.drop_duplicates("node_id").set_index("node_id")["label"]
+    df_top_conditions = (
+        trial_condition.groupby("condition")["trial"].nunique()
+        .sort_values(ascending=False).head(15).rename("trials").reset_index()
+    )
+    df_top_conditions["label"] = df_top_conditions["condition"].map(_cond_label)
+    df_top_conditions = df_top_conditions[["label", "trials"]]
     df_top_drugs = top_entities("rxcui", ["rxcui", "name"])
     df_top_classes = top_entities("rxcui_class", ["class_type", "rela", "class_name"])
     df_top_raw_interventions = top_entities("intervention", ["raw_name"])

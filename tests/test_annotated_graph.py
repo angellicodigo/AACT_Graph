@@ -166,11 +166,13 @@ def test_assemble_annotated_graph_topology() -> None:
     assert edgeData2["rela"] == "ci_with"
 
     # 5. Verify cross-trial equivalence edges
-    # Same Condition
-    cond1 = "cond_NCT00000001_diabetes mellitus, type 2"
-    cond2 = "cond_NCT00000002_diabetes mellitus, type 2"
-    assert graph.has_edge(cond1, cond2)
-    assert graph.edges[cond1, cond2]["edge_type"] == "same_condition"
+    # Shared condition node: trial A -> condition <- trial B, with no same_condition edge
+    cond = "cond_diabetes mellitus, type 2"
+    assert graph.nodes[cond]["node_type"] == "condition"
+    assert graph.has_edge("NCT00000001", cond) and graph.has_edge("NCT00000002", cond)
+    assert graph.edges["NCT00000001", cond]["edge_type"] == "has_condition"
+    assert sum(1 for _, d in graph.nodes(data=True) if d["node_type"] == "condition") == 1
+    assert not any(d["edge_type"] == "same_condition" for _, _, d in graph.edges(data=True))
 
     # Same Intervention
     assert graph.has_edge("int_NCT00000001_0", "int_NCT00000002_0")
@@ -326,23 +328,63 @@ def test_same_class_different_rela_keeps_both_edges() -> None:
     assert scores == {"may_treat": 0.6, "may_prevent": 0.4}
 
 
-def test_same_class_equivalence_requires_same_rela() -> None:
-    """Regression: a may_treat X trial must not link to a CI_with X trial."""
-    g = assemble_annotated_graph(
-        ["NCT00000001", "NCT00000002"], {}, [],
-        {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": _ivn([_c("CI_with", 1.0)])},
-    )
-    assert not any(d.get("edge_type") == "same_class" for _, _, d in g.edges(data=True))
+def _same_class_edges(g) -> list:
+    return [(u, v) for u, v, d in g.edges(data=True) if d.get("edge_type") == "same_class"]
 
+
+def _two_trials(clsA: dict, clsB: dict, nameB: str = "Dx"):
+    ann = {"NCT00000001": _ivn([clsA]), "NCT00000002": _ivn([{**clsB, "className": nameB}])}
+    return assemble_annotated_graph(["NCT00000001", "NCT00000002"], {}, [], ann)
+
+
+def test_same_class_links_different_relas_of_same_class_type() -> None:
+    """may_treat (0.90) and may_diagnose (0.60) are both DISEASE relas, same name, both > 0.5 -> linked."""
+    g = _two_trials(_c("may_treat", 0.9), _c("may_diagnose", 0.6))
+    assert len(_same_class_edges(g)) == 1
+    # The two class nodes stay separate, one per trial
+    assert g.has_node("class_NCT00000001_D1_may_treat") and g.has_node("class_NCT00000002_D1_may_diagnose")
+
+
+def test_same_class_rejects_relas_from_different_class_types() -> None:
+    mixed = {"classType": "MOA", "classId": "D1", "className": "Dx", "rela": "CI_MoA", "score": 0.9}
+    assert _same_class_edges(_two_trials(_c("may_treat", 0.9), mixed)) == []
+    # PE vs MoA relas also never link
+    pe = {"classType": "PE", "classId": "D1", "className": "Dx", "rela": "has_PE", "score": 0.9}
+    moa = {"classType": "MOA", "classId": "D1", "className": "Dx", "rela": "has_MoA", "score": 0.9}
+    assert _same_class_edges(_two_trials(pe, moa)) == []
+    # but CI_PE and has_PE are the same class type
+    ci_pe = {**pe, "rela": "CI_PE"}
+    assert len(_same_class_edges(_two_trials(ci_pe, pe))) == 1
+
+
+def test_same_class_requires_both_scores_above_half() -> None:
+    assert _same_class_edges(_two_trials(_c("may_treat", 0.9), _c("may_treat", 0.5))) == []  # 0.50 is not above
+    assert _same_class_edges(_two_trials(_c("may_treat", 0.4), _c("may_treat", 0.9))) == []
+    assert len(_same_class_edges(_two_trials(_c("may_treat", 0.51), _c("may_treat", 0.51)))) == 1
+    # low-score class nodes still exist with their weighted rxcui edge, they just aren't linked
+    g = _two_trials(_c("may_treat", 0.4), _c("may_treat", 0.9))
+    assert g.has_node("class_NCT00000001_D1_may_treat")
+
+
+def test_same_class_requires_same_name_case_insensitive() -> None:
+    assert _same_class_edges(_two_trials(_c("may_treat", 0.9), _c("may_treat", 0.9), nameB="Other")) == []
+    assert len(_same_class_edges(_two_trials(_c("may_treat", 0.9), _c("may_treat", 0.9), nameB="dX"))) == 1
+
+
+def test_condition_nodes_are_shared_but_interventions_and_rxcuis_are_not() -> None:
+    ann = {n: _ivn([_c("may_treat", 0.9)]) for n in ("NCT00000001", "NCT00000002")}
     g = assemble_annotated_graph(
-        ["NCT00000001", "NCT00000002"], {}, [],
-        {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": _ivn([_c("may_treat", 1.0)])},
+        list(ann), {}, [("NCT00000001", "Pain"), ("NCT00000002", "pain")], ann
     )
-    assert any(d.get("edge_type") == "same_class" for _, _, d in g.edges(data=True))
+    types = {t: [n for n, d in g.nodes(data=True) if d["node_type"] == t] for t in ("condition", "intervention", "rxcui")}
+    assert types["condition"] == ["cond_pain"]  # one shared node (case-insensitive)
+    assert len(types["intervention"]) == 2 and len(types["rxcui"]) == 2
+    edge_types = {d["edge_type"] for _, _, d in g.edges(data=True)}
+    assert {"same_intervention", "same_rxcui"} <= edge_types and "same_condition" not in edge_types
 
 
 def test_unmatched_trials_excluded_by_default() -> None:
-    """Regression: trials recorded as {"interventions": []} must not enter the graph (or form same_condition edges)."""
+    """Regression: trials recorded as {"interventions": []} must not enter the graph (or add condition nodes)."""
     ncts = ["NCT00000001", "NCT00000002", "NCT00000003"]
     ann = {"NCT00000001": _ivn([_c("may_treat", 1.0)]), "NCT00000002": {"interventions": []}, "NCT00000003": {"interventions": []}}
     conds = [(n, "Diabetes") for n in ncts]

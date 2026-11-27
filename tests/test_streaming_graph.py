@@ -76,6 +76,9 @@ def test_streaming_matches_in_memory_star_graph(tmp_path: Path, patched) -> None
 
     assert set(df_nodes["node_id"]) == set(ref.nodes)
     assert not df_nodes["node_id"].duplicated().any()
+    # shared condition nodes exist once even though their trials are spread across batches
+    assert (df_nodes["node_type"] == "condition").sum() == 2
+    assert not ((df_nodes["node_type"] == "condition") & df_nodes["label"].isna()).any()
     ref_edges = {(frozenset((u, v)), d["edge_type"]) for u, v, d in ref.edges(data=True)}
     assert _edge_set(df_edges) == ref_edges
     assert "NCT99999999" not in set(df_nodes["node_id"])
@@ -114,7 +117,7 @@ def test_memory_index_is_per_concept_not_per_trial(tmp_path: Path, patched) -> N
     _, edges_p = gg.stream_annotated_graph_to_parquet(annFile, tmp_path, tmp_path, "g", batch_size=50)
     df = pd.read_parquet(edges_p)
     # 200 trials sharing a handful of concepts: a clique would be ~tens of thousands of same_* edges
-    assert df["edge_type"].isin(["same_condition", "same_intervention", "same_rxcui", "same_class"]).sum() < 2000
+    assert df["edge_type"].isin(["same_intervention", "same_rxcui", "same_class"]).sum() < 2000
 
 
 def test_in_memory_export_is_atomic(tmp_path: Path) -> None:

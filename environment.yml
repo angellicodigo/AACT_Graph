@@ -11,6 +11,8 @@ dependencies:
   - pandas
   - pyarrow
   - loguru
+  - psutil
+  - ijson
   - ipykernel
   - pytest
   - pip
