@@ -1,6 +1,9 @@
 """RxNav REST API client for resolving drug strings to RxCUIs and candidate metadata."""
 
 import argparse
+import re
+import time
+import unicodedata
 from typing import Any, Iterable, Mapping, Optional, Sequence, Set, overload
 from loguru import logger
 import requests
@@ -17,20 +20,66 @@ session.mount("https://", adapter)
 session.mount("http://", adapter)
 
 
+MAX_TERM_CHARS = 200
+_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"), "-")
+_QUOTES = {**dict.fromkeys(map(ord, "\u2018\u2019\u201a\u2032"), "'"),
+           **dict.fromkeys(map(ord, "\u201c\u201d\u201e\u2033"), '"')}
+
+
+def normalize_lookup_term(term: str) -> str:
+    """Cleans a raw intervention string for RxNav lookup only (the raw string is kept elsewhere).
+
+    Unicode NFKC (full-width, superscripts, ligatures, non-breaking spaces), curly quotes and
+    fancy dashes to ASCII, control characters removed, whitespace collapsed, wrapping quotes and
+    trailing punctuation stripped, and length capped. Case is left alone: RxNav matching is
+    case-insensitive; callers lowercase when they need a dedupe key.
+    """
+    s = unicodedata.normalize("NFKC", str(term))
+    s = s.translate(_DASHES).translate(_QUOTES)
+    s = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s.strip(" \t\"'`;:,.")
+    if len(s) > MAX_TERM_CHARS:
+        s = s[:MAX_TERM_CHARS].rsplit(" ", 1)[0]
+    return s
+
+
+_match_cache: dict[tuple[str, int], Optional[dict[str, Any]]] = {}
+
+
 def _fetch_approximate_match(
     term: str,
     max_entries: int,
 ) -> Optional[dict[str, Any]]:
-    """Performs HTTP GET to RxNav approximateTerm API for a single term."""
-    clean_term = term.strip()
+    """Performs HTTP GET to RxNav approximateTerm API for a single term (cached, retried)."""
+    clean_term = normalize_lookup_term(term)
     if not clean_term:
         return None
+    cacheKey = (clean_term.lower(), max_entries)
+    if cacheKey in _match_cache:
+        return _match_cache[cacheKey]
+    result = _request_approximate_match(clean_term, max_entries)
+    if result is not _FAILED:
+        _match_cache[cacheKey] = result  # only cache real answers, never transient failures
+        return result
+    return None
+
+
+_FAILED: Any = object()
+
+
+def _request_approximate_match(clean_term: str, max_entries: int) -> Any:
 
     url = "https://rxnav.nlm.nih.gov/REST/approximateTerm.json"
     try:
-        response = session.get(url, params={"term": clean_term, "maxEntries": max_entries}, timeout=5)
-        if response.status_code != 200:
-            return None
+        response = None
+        for attempt in range(3):
+            response = session.get(url, params={"term": clean_term, "maxEntries": max_entries}, timeout=10)
+            if response.status_code == 200 or (response.status_code < 500 and response.status_code != 429):
+                break
+            time.sleep(1.5 * (attempt + 1))
+        if response is None or response.status_code != 200:
+            return _FAILED if (response is None or response.status_code >= 429) else None
         candidates = response.json().get("approximateGroup", {}).get("candidate", [])
         if not candidates:
             return None
@@ -63,8 +112,8 @@ def _fetch_approximate_match(
             "source": top_candidate.get("source"),
             "candidates": parsed_candidates,
         }
-    except requests.RequestException:
-        return None
+    except (requests.RequestException, ValueError):
+        return _FAILED
 
 
 @overload
