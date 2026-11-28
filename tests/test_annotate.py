@@ -102,3 +102,20 @@ def test_more_than_26_classes_does_not_crash(monkeypatch, fake_rxnav) -> None:
     monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda rxcui, relaSource="MEDRT": many)
     out = ann.resolve_trial_interventions(FakeLLM(chooser), None, "ctx", [("Metformin", "DRUG")], 10)
     assert len(out[0]["classes"]) == ann.MAX_OPTIONS
+
+
+def test_correct_candidate_beyond_top5_is_found(monkeypatch) -> None:
+    wrong = [{"rxcui": str(i), "name": f"Wrong {i}", "score": str(100 - i)} for i in range(1, 12)]
+    right = {"rxcui": "6809", "name": "Metformin", "score": "1"}  # ranked 12th by RxNav score
+    monkeypatch.setattr(ann, "getApproximateMatch", lambda n, maxEntries=10: {"candidates": wrong + [right]})
+    monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda *a, **k: [])
+    llm = FakeLLM(chooser)
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("metformin", "DRUG")], maxEntries=100)
+    assert [r["rxcui"] for r in out] == ["6809"]
+    assert llm.chat_calls == 3  # 3 verification rounds of 5 (12th is in round 3); no class call
+
+
+def test_matched_drugs_stop_being_verified(fake_rxnav) -> None:
+    llm = FakeLLM(chooser)
+    ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin", "DRUG")], maxEntries=100)
+    assert llm.chat_calls == 2  # candidate 2 matches in round 1; nothing further is verified

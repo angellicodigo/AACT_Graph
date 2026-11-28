@@ -174,7 +174,8 @@ def score_output(
 
 
 MAX_OPTIONS = 26  # one letter per option, A-Z
-DEFAULT_MAX_CANDIDATES = 5
+DEFAULT_MAX_CANDIDATES = 100  # all RxNav candidates are eligible; Jev checks them best-first, in chunks
+VERIFY_CHUNK = 5  # candidates verified per drug per batched Jev round
 
 
 @dataclass(frozen=True)
@@ -408,6 +409,7 @@ def resolve_trial_interventions(
     maxEntries: int,
     maxCandidates: int = DEFAULT_MAX_CANDIDATES,
     classCache: Optional[dict[str, list[dict[str, str]]]] = None,
+    verifyChunk: int = VERIFY_CHUNK,
 ) -> list[dict[str, Any]]:
     """Resolves all of a trial's interventions with two batched engine calls.
 
@@ -419,21 +421,31 @@ def resolve_trial_interventions(
     uniqueDrugs = list(dict.fromkeys(drugs))
 
     # --- Call 1: verify candidates --------------------------------------------------------
-    verifyKeys: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
-    verifyRequests: list[JevRequest] = []
-    for drug in uniqueDrugs:
-        for cand in get_candidates(drug[0], maxEntries, maxCandidates):
-            verifyKeys.append((drug, cand))
-            verifyRequests.append(
-                build_verification_request(trialContext, drug[0], str(cand["name"]), str(cand["rxcui"]))
-            )
-
+    # Every RxNav candidate (up to maxEntries) is eligible, best RxNav score first, and the first
+    # one Jev accepts wins, as in the original one-at-a-time loop. To keep this batched we verify in
+    # rounds of `verifyChunk` candidates per still-unmatched drug and stop asking about a drug as
+    # soon as it matches, so most drugs finish in round 1.
+    pending: dict[tuple[str, str], list[Mapping[str, Any]]] = {
+        drug: get_candidates(drug[0], maxEntries, maxCandidates) for drug in uniqueDrugs
+    }
     matchedByDrug: dict[tuple[str, str], Mapping[str, Any]] = {}
-    for (drug, cand), result in zip(verifyKeys, decide_jev_batch(llm, samplingParams, verifyRequests)):
-        if drug in matchedByDrug:
-            continue  # candidates are in best-RxNav-score-first order; first valid one wins
-        if is_valid_match(result)[0]:
-            matchedByDrug[drug] = cand
+    while True:
+        verifyKeys: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
+        verifyRequests: list[JevRequest] = []
+        for drug, cands in pending.items():
+            if drug in matchedByDrug:
+                continue
+            for cand in cands[:verifyChunk]:
+                verifyKeys.append((drug, cand))
+                verifyRequests.append(
+                    build_verification_request(trialContext, drug[0], str(cand["name"]), str(cand["rxcui"]))
+                )
+            pending[drug] = cands[verifyChunk:]
+        if not verifyRequests:
+            break
+        for (drug, cand), result in zip(verifyKeys, decide_jev_batch(llm, samplingParams, verifyRequests)):
+            if drug not in matchedByDrug and is_valid_match(result)[0]:
+                matchedByDrug[drug] = cand  # chunk is in best-score-first order
 
     # --- Call 2: score RxClasses of verified drugs -----------------------------------------
     classesByDrug: dict[tuple[str, str], list[dict[str, str]]] = {}
@@ -650,7 +662,7 @@ def main() -> None:
     parser.add_argument("--statuses", nargs="+", default=["COMPLETED"], help="Allowed overall statuses")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
     parser.add_argument("--max_entries", type=int, default=100, help="Max RxNav approximateTerm entries (1-100)")
-    parser.add_argument("--max_candidates", type=int, default=DEFAULT_MAX_CANDIDATES, help="RxNav candidates verified per intervention")
+    parser.add_argument("--max_candidates", type=int, default=DEFAULT_MAX_CANDIDATES, help="Max RxNav candidates Jev may check per intervention (best score first, stops at first valid)")
     parser.add_argument("--has_results", action="store_true", help="Only trials with posted summary results")
     parser.add_argument("--output", type=str, default="annotations.json", help="Output JSON path")
     parser.add_argument("--checkpoint_interval", type=int, default=10, help="Save interval in trials")
