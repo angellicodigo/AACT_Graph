@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence, Set
 
 from dotenv import find_dotenv, load_dotenv
-from vllm import LLM, SamplingParams
+try:
+    from vllm import LLM, SamplingParams
+    HAS_VLLM = True
+except ImportError:
+    HAS_VLLM = False
+    LLM = Any
+    SamplingParams = Any
 
 
 @dataclass(frozen=True)

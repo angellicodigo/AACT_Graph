@@ -1,27 +1,32 @@
-"""Offline tests for gemma/annotate.py using a fake vLLM engine and fake RxNav."""
+"""Tests for src/annotate.py validating candidate selection and single-pass binary class scoring."""
+
+from __future__ import annotations
 
 import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from typing import Any, Mapping
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_DIR = REPO_ROOT / "src"
+for path_entry in (SRC_DIR, REPO_ROOT):
+    if str(path_entry) not in sys.path:
+        sys.path.insert(0, str(path_entry))
 
-from gemma import annotate as ann  # noqa: E402
+from src import annotate as ann  # noqa: E402
 
 
-class FakeLLM:
-    """Mimics llm.chat(): puts ~all probability on a letter chosen by `chooser(prompt)->option label`."""
+class FakeAnnotationLLM:
+    """Mock engine simulating Jev responses for candidate selection and binary class scoring."""
 
-    def __init__(self, chooser):
+    def __init__(self, chooser) -> None:
         self.chooser = chooser
         self.chat_calls = 0
 
-    def chat(self, conversations, samplingParams, **kwargs):
+    def chat(self, conversations, samplingParams, **kwargs) -> list[SimpleNamespace]:
         assert kwargs["continue_final_message"] is True
         assert kwargs["chat_template_kwargs"] == {"enable_thinking": False}
         self.chat_calls += 1
@@ -31,91 +36,97 @@ class FakeLLM:
             letters = {}
             for line in prompt.splitlines():
                 if line.startswith("(") and line[2:4] == ") ":
-                    letters[line[4:].split(":")[0]] = line[1]
-            target = letters[self.chooser(prompt)]
+                    labelPart = line[4:].split(":")[0].strip()
+                    letters[labelPart] = line[1]
+            chosenLabel = self.chooser(prompt)
+            targetLetter = letters.get(chosenLabel, "A")
             logprobs = {
-                i: SimpleNamespace(decoded_token=l, logprob=math.log(0.9 if l == target else 0.01))
+                i: SimpleNamespace(decoded_token=l, logprob=math.log(0.95 if l == targetLetter else 0.01))
                 for i, l in enumerate(sorted(set(letters.values())))
             }
-            outputs.append(SimpleNamespace(outputs=[SimpleNamespace(logprobs=[logprobs])]))
+            outputs.append(SimpleNamespace(outputs=[SimpleNamespace(logprobs=[logprobById]) for logprobById in [logprobs]]))
         return outputs
 
 
-def chooser(prompt: str) -> str:
-    if "valid drug match for the trial intervention" in prompt:
-        return "yes" if 'Candidate RxNorm Concept: "Metformin' in prompt else "no"
-    # class scoring: prefer the Diabetes class
-    for line in prompt.splitlines():
-        if line.startswith("(") and "Diabetes" in line:
-            return line[4:].split(":")[0]
-    return "C0"
+def annotation_chooser(prompt: str) -> str:
+    """Decision logic: selects Metformin if present, otherwise yes for Diabetes and no otherwise."""
+    if "Choose the candidate concept that is the best" in prompt:
+        for line in prompt.splitlines():
+            if line.startswith("(") and "Metformin" in line:
+                return line[4:].split(":")[0].strip()
+        return "None"
+
+    # Step 2: Binary yes/no for MED-RT classes
+    if "Does this clinical trial investigate" in prompt:
+        return "yes" if "Diabetes" in prompt else "no"
+
+    return "no"
 
 
 @pytest.fixture
-def fake_rxnav(monkeypatch):
-    def approx(name, maxEntries=10):
-        return {"candidates": [
-            {"rxcui": "1", "name": "Wrong Drug", "score": "90"},
-            {"rxcui": "6809", "name": "Metformin", "score": "80"},
-        ]}
+def fake_rxnav(monkeypatch) -> None:
+    def approx(name, maxEntries=100):
+        return {
+            "candidates": [
+                {"rxcui": "1", "name": "Wrong Drug", "score": "95"},
+                {"rxcui": "6809", "name": "Metformin", "score": "80"},
+                {"rxcui": "6809", "name": "Metformin", "score": "60"},  # duplicate name with lower score
+            ]
+        }
 
-    classes = [{"classType": "DISEASE", "classId": "D1", "className": "Diabetes", "rela": "may_treat"}] + [
-        {"classType": "PE", "classId": f"P{i}", "className": f"Effect {i}", "rela": "has_pe"} for i in range(14)
+    classes = [
+        {"classType": "DISEASE", "classId": "D1", "className": "Diabetes", "rela": "may_treat"},
+        {"classType": "DISEASE", "classId": "D1", "className": "Diabetes", "rela": "may_prevent"},  # same name, different rela
+        {"classType": "PE", "classId": "P1", "className": "Headache", "rela": "has_pe"},
     ]
     monkeypatch.setattr(ann, "getApproximateMatch", approx)
     monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda rxcui, relaSource="MEDRT": classes)
 
 
 def test_trial_resolution_uses_two_batched_engine_calls(fake_rxnav) -> None:
-    llm = FakeLLM(chooser)
+    """Validates that candidate selection is call 1 and single-pass binary class scoring is call 2."""
+    llm = FakeAnnotationLLM(annotation_chooser)
     out = ann.resolve_trial_interventions(
-        llm, None, "ctx", [("Metformin 500mg", "DRUG"), ("metformin tablet", "DRUG")], maxEntries=10
+        llm, None, "ctx", [("Metformin 500mg", "DRUG"), ("Metformin tablet", "DRUG")], maxEntries=100
     )
-    assert llm.chat_calls == 2  # one verification batch + one class-scoring batch for the WHOLE trial
-    assert [r["rxcui"] for r in out] == ["6809", "6809"]  # lower-ranked correct candidate found after wrong one
+    assert llm.chat_calls == 2  # exactly two batched calls: 1 selection batch + 1 single-pass class batch
+    assert len(out) == 2
+    assert [r["rxcui"] for r in out] == ["6809", "6809"]
 
 
-def test_all_classes_kept_up_to_26_and_scores_sum_to_one(fake_rxnav) -> None:
-    out = ann.resolve_trial_interventions(FakeLLM(chooser), None, "ctx", [("Metformin", "DRUG")], 10)
+def test_same_name_different_relas_evaluated_independently(fake_rxnav) -> None:
+    """Classes with the same name but different relas are both evaluated independently."""
+    llm = FakeAnnotationLLM(annotation_chooser)
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin", "DRUG")], maxEntries=100)
     classes = out[0]["classes"]
-    assert len(classes) == 15  # previously silently truncated to 10
+    # Both may_treat and may_prevent should be evaluated
+    relas = {c["rela"] for c in classes}
+    assert "may_treat" in relas
+    assert "may_prevent" in relas
     assert sum(c["score"] for c in classes) == pytest.approx(1.0, abs=1e-3)
-    assert classes[0]["className"] == "Diabetes"
-    assert all(c["score"] >= 0 for c in classes)
 
 
-def test_unverified_drug_is_dropped(monkeypatch) -> None:
-    monkeypatch.setattr(ann, "getApproximateMatch", lambda n, maxEntries=10: {"candidates": [
-        {"rxcui": "1", "name": "Wrong Drug", "score": "90"}]})
-    monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda *a, **k: [])
-    out = ann.resolve_trial_interventions(FakeLLM(chooser), None, "ctx", [("KPG818", "DRUG")], 10)
+def test_unverified_drug_is_dropped_when_jev_selects_none(monkeypatch) -> None:
+    """When Jev selects 'None', the intervention is dropped from output."""
+    monkeypatch.setattr(ann, "getApproximateMatch", lambda n, maxEntries=100: {
+        "candidates": [{"rxcui": "999", "name": "Unrelated Chemical", "score": "50"}]
+    })
+    # Chooser selects "None"
+    llm = FakeAnnotationLLM(lambda p: "None")
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("Experimental Compound X", "DRUG")], maxEntries=100)
     assert out == []
 
 
-def test_clean_token_handles_sentencepiece_prefix() -> None:
-    assert ann.clean_token_text("▁A") == "A"
-    assert ann.clean_token_text("b).") == "B"
-
-
-def test_more_than_26_classes_does_not_crash(monkeypatch, fake_rxnav) -> None:
-    many = [{"classType": "PE", "classId": f"P{i}", "className": f"Effect {i}", "rela": "has_pe"} for i in range(40)]
-    monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda rxcui, relaSource="MEDRT": many)
-    out = ann.resolve_trial_interventions(FakeLLM(chooser), None, "ctx", [("Metformin", "DRUG")], 10)
-    assert len(out[0]["classes"]) == ann.MAX_OPTIONS
-
-
-def test_correct_candidate_beyond_top5_is_found(monkeypatch) -> None:
-    wrong = [{"rxcui": str(i), "name": f"Wrong {i}", "score": str(100 - i)} for i in range(1, 12)]
-    right = {"rxcui": "6809", "name": "Metformin", "score": "1"}  # ranked 12th by RxNav score
-    monkeypatch.setattr(ann, "getApproximateMatch", lambda n, maxEntries=10: {"candidates": wrong + [right]})
-    monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda *a, **k: [])
-    llm = FakeLLM(chooser)
-    out = ann.resolve_trial_interventions(llm, None, "ctx", [("metformin", "DRUG")], maxEntries=100)
-    assert [r["rxcui"] for r in out] == ["6809"]
-    assert llm.chat_calls == 3  # 3 verification rounds of 5 (12th is in round 3); no class call
-
-
-def test_matched_drugs_stop_being_verified(fake_rxnav) -> None:
-    llm = FakeLLM(chooser)
-    ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin", "DRUG")], maxEntries=100)
-    assert llm.chat_calls == 2  # candidate 2 matches in round 1; nothing further is verified
+def test_duplicate_candidate_names_keep_highest_score() -> None:
+    """Candidate deduplication retains only the highest score for repeated names."""
+    raw = [
+        {"name": "Aspirin", "score": "60", "rxcui": "1"},
+        {"name": "Aspirin", "score": "95", "rxcui": "2"},
+        {"name": "Aspirin", "score": "80", "rxcui": "3"},
+        {"name": "Ibuprofen", "score": "75", "rxcui": "4"},
+    ]
+    filtered = ann.filter_top_candidates(raw, maxCount=25)
+    assert len(filtered) == 2
+    aspirin = next(c for c in filtered if c["name"] == "Aspirin")
+    assert aspirin["score"] == "95"
+    assert aspirin["rxcui"] == "2"
