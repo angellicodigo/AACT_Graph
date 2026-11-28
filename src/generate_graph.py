@@ -884,7 +884,7 @@ def attach_intervention_hierarchy_for_trial(
     rxNodesByKey: dict[str, list[str]],
     classNodesByKey: dict[str, list[str]],
 ) -> None:
-    """Attaches trial-scoped intervention, RxCUI, and RxClass nodes with weighted edges."""
+    """Attaches trial-scoped intervention, RxCUI (one per intervention) and RxClass nodes with weighted edges."""
     for idx, item in enumerate(interventions):
         rawName = item.get("rawName") or ""
         itype = item.get("interventionType") or ""
@@ -908,17 +908,18 @@ def attach_intervention_hierarchy_for_trial(
         if not rxcui:
             continue
 
-        # Scoped RxCUI node
-        rxNodeId = f"rx_{nct}_{rxcui}"
-        if not graph.has_node(rxNodeId):
-            graph.add_node(
-                rxNodeId,
-                node_type="rxcui",
-                label=matchedName,
-                rxcui=rxcui,
-                name=matchedName,
-                nct_id=nct,
-            )
+        # One RxCUI node per intervention (not per distinct RxCUI in the trial), so the number of
+        # intervention nodes equals the number of RxCUI nodes even when two interventions of one trial
+        # resolve to the same RxCUI (e.g. "Placebo" and "Placebo tablet").
+        rxNodeId = f"rx_{nct}_{idx}_{rxcui}"
+        graph.add_node(
+            rxNodeId,
+            node_type="rxcui",
+            label=matchedName,
+            rxcui=rxcui,
+            name=matchedName,
+            nct_id=nct,
+        )
         graph.add_edge(intNodeId, rxNodeId, edge_type="resolved_to", label="resolved_to")
         rxNodesByKey.setdefault(rxcui, []).append(rxNodeId)
 
@@ -1281,7 +1282,6 @@ def generate_graph(
     in_memory: bool = False,
     batch_size: int = 5000,
     log_interval: float = 30.0,
-    memory_limit_gb: Optional[float] = None,
     trace_memory: bool = False,
 ) -> nx.Graph:
     """Extracts clinical trials, resolves drugs to RxNorm, and builds a NetworkX graph.
@@ -1289,13 +1289,12 @@ def generate_graph(
     See _generate_graph for the graph designs. With toLog the run writes a timestamped .log file into the
     output directory: environment and memory limits, per-phase time and memory for every batch, a heartbeat
     every log_interval seconds (current phase, RSS, system / cgroup memory), warnings at 70/80/90/95% of
-    the memory limit (memory_limit_gb, default: cgroup or machine limit), which phase raised the peak, the
+    the cgroup or machine memory limit, which phase raised the peak, the
     largest equivalence concepts, and a final summary. trace_memory adds tracemalloc allocation sites (slow).
     """
     runlog = RunLog(
         enabled=toLog,
         interval_s=log_interval,
-        memory_limit_mb=memory_limit_gb * 1024 if memory_limit_gb else None,
         trace_memory=trace_memory,
     )
     try:
@@ -1395,13 +1394,6 @@ if __name__ == "__main__":
         help="With --log: seconds between memory heartbeat lines (default: 30)",
     )
     parser.add_argument(
-        "--memory_limit_gb",
-        type=float,
-        default=None,
-        dest="memory_limit_gb",
-        help="With --log: memory limit of the job in GB for the 70/80/90/95%% warnings (default: cgroup/machine limit)",
-    )
-    parser.add_argument(
         "--trace_memory",
         action="store_true",
         dest="trace_memory",
@@ -1423,6 +1415,5 @@ if __name__ == "__main__":
         in_memory=args.in_memory,
         batch_size=args.batch_size,
         log_interval=args.log_interval,
-        memory_limit_gb=args.memory_limit_gb,
         trace_memory=args.trace_memory,
     )

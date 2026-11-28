@@ -192,12 +192,10 @@ class RunLog:
         self,
         enabled: bool = True,
         interval_s: float = 30.0,
-        memory_limit_mb: Optional[float] = None,
         trace_memory: bool = False,
     ):
         self.enabled = enabled
         self.interval_s = max(1.0, float(interval_s))
-        self.memory_limit_override_mb = memory_limit_mb
         self.trace_memory = trace_memory
 
         self.phase_name = "startup"
@@ -283,8 +281,6 @@ class RunLog:
         return time.perf_counter() - self._started_at
 
     def limit_mb(self, snap: Optional[Mapping[str, Optional[float]]] = None) -> Optional[float]:
-        if self.memory_limit_override_mb:
-            return self.memory_limit_override_mb
         snap = snap or self._snap()
         limits = [v for v in (snap.get("cgroup_limit_mb"), snap.get("sys_total_mb")) if v]
         return min(limits) if limits else None
@@ -403,10 +399,13 @@ class RunLog:
         logger.info(f"config: {dict(config)}")
         logger.info(f"memory at start: {format_snapshot(snap)}")
         limit = self.limit_mb(snap)
-        source = ("--memory_limit_gb" if self.memory_limit_override_mb else
-                  "cgroup limit" if snap.get("cgroup_limit_mb") else "machine total")
-        logger.info(f"memory limit used for warnings: {limit:,.0f} MB ({source}); warns at "
-                    f"{', '.join(f'{t:.0%}' for t in self.WARN_FRACTIONS)}" if limit else "memory limit unknown")
+        source = "cgroup limit" if snap.get("cgroup_limit_mb") else "machine total"
+        if limit:
+            logger.info(f"memory limit used for warnings: {limit:,.0f} MB ({source}); warns at "
+                        f"{', '.join(f'{t:.0%}' for t in self.WARN_FRACTIONS)}. NOTE: a scheduler such as LSF can "
+                        f"enforce a lower limit than this; compare against your requested memory.")
+        else:
+            logger.info("memory limit unknown")
         lsf = {k: v for k, v in os.environ.items() if k.startswith("LSB_") and k in (
             "LSB_JOBID", "LSB_JOBNAME", "LSB_QUEUE", "LSB_HOSTS", "LSB_MCPU_HOSTS", "LSB_DJOB_NUMPROC")}
         if lsf:

@@ -92,8 +92,10 @@ def test_heartbeat_reports_current_phase(captured) -> None:
 
 
 def test_threshold_warning_logged_once_for_highest_level(monkeypatch, captured) -> None:
-    monkeypatch.setattr(runlog, "memory_snapshot", lambda: {"rss_mb": 96.0, "peak_rss_mb": 96.0})
-    rl = RunLog(enabled=True, memory_limit_mb=100.0)
+    monkeypatch.setattr(
+        runlog, "memory_snapshot", lambda: {"rss_mb": 96.0, "peak_rss_mb": 96.0, "cgroup_limit_mb": 100.0}
+    )
+    rl = RunLog(enabled=True)
     rl.sample()
     rl.sample()
     warnings = [line for line in captured if line.startswith("WARNING") and "MEMORY" in line]

@@ -140,8 +140,8 @@ def test_assemble_annotated_graph_topology() -> None:
     assert graph.has_edge("NCT00000001", "int_NCT00000001_0")
 
     # 3. Verify scoped RxCUI nodes
-    rx1 = "rx_NCT00000001_6809"
-    rx2 = "rx_NCT00000002_6809"
+    rx1 = "rx_NCT00000001_0_6809"
+    rx2 = "rx_NCT00000002_0_6809"
     assert graph.has_node(rx1)
     assert graph.has_node(rx2)
     assert graph.nodes[rx1]["node_type"] == "rxcui"
@@ -402,3 +402,22 @@ def test_scan_annotated_ncts_counts_only_matched_trials(tmp_path: Path) -> None:
     f.write_text(json.dumps(data), encoding="utf-8")
     assert scan_annotated_ncts(f) == ["NCT00000002", "NCT00000003", "NCT00000004"]
     assert scan_annotated_ncts(f, max_trials=2) == ["NCT00000002", "NCT00000003"]
+
+
+def test_one_rxcui_node_per_intervention_even_when_a_trial_repeats_an_rxcui() -> None:
+    """Regression: two interventions of one trial resolving to the same RxCUI used to share one rxcui node."""
+    def iv(raw):
+        return {"rawName": raw, "interventionType": "DRUG", "rxcui": "8375", "matchedName": "Placebo",
+                "classes": [_c("may_treat", 1.0)]}
+
+    ann = {
+        "NCT00000001": {"interventions": [iv("Placebo"), iv("Placebo tablet"), iv("PLACEBO")]},
+        "NCT00000002": {"interventions": [iv("Placebo")]},
+    }
+    g = assemble_annotated_graph(list(ann), {}, [], ann)
+    count = lambda t: sum(1 for _, d in g.nodes(data=True) if d["node_type"] == t)
+    assert count("intervention") == count("rxcui") == 4
+    # each intervention still resolves to exactly one rxcui node
+    for n, d in g.nodes(data=True):
+        if d["node_type"] == "intervention":
+            assert sum(1 for m in g.neighbors(n) if g.nodes[m]["node_type"] == "rxcui") == 1
