@@ -17,13 +17,9 @@ from typing import Any, Mapping, Optional, Sequence, Set
 
 from dotenv import find_dotenv, load_dotenv
 
-try:
-    from vllm import LLM, SamplingParams
-    HAS_VLLM = True
-except ImportError:
-    HAS_VLLM = False
-    LLM = Any  # type: ignore[misc, assignment]
-    SamplingParams = Any  # type: ignore[misc, assignment]
+# vllm is imported inside initialize_gemma_engine, not here: importing it loads torch, takes seconds and
+# prints Triton/GPU INFO lines, which is noise for anything that only needs the pure functions in this file
+# (a notebook, the tests, the graph code).
 
 MAX_OPTIONS = 26  # one letter per option, A-Z (up to 25 candidates + 1 None option)
 DEFAULT_MAX_CANDIDATES = 25  # top candidates evaluated by Jev selection
@@ -79,8 +75,10 @@ def initialize_gemma_engine(modelPath: str) -> tuple[Any, Any]:
     Outputs:
         Tuple containing the initialized vLLM LLM instance and SamplingParams configured for 1-token readout.
     """
-    if not HAS_VLLM:
-        raise RuntimeError("vllm is not installed or available in this environment.")
+    try:
+        from vllm import LLM, SamplingParams
+    except ImportError as exc:
+        raise RuntimeError("vllm is not installed or available in this environment.") from exc
     engine = LLM(
         model=modelPath,
         max_model_len=32768,
