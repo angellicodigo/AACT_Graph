@@ -427,6 +427,8 @@ def test_single_class_verification_request_structure() -> None:
 
     assert "(A) yes: investigated or targeted: may_treat -> Type 2 Diabetes" in prompt
     assert "(B) no: not investigated or not targeted in this trial" in prompt
+    assert 'Drug: "Metformin"\n' in prompt
+    assert "6809" not in prompt and "RxCUI" not in prompt  # the identifier is not shown to Jev
 
 
 def test_decide_single_pass_batch_does_not_reverse_options() -> None:

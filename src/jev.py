@@ -468,7 +468,7 @@ def build_single_class_verification_request(
     Inputs:
         trialContext: Formatted clinical context string of the trial.
         drugName: Verified drug concept name.
-        rxcui: Concept unique identifier of the drug.
+        rxcui: Concept unique identifier of the drug (kept for callers; deliberately not shown to Jev).
         classInfo: Dictionary containing 'className', 'classType', and 'rela'.
     Outputs:
         JevRequest configured for binary yes/no evaluation of the class relationship.
@@ -478,7 +478,7 @@ def build_single_class_verification_request(
     rela = classInfo.get("rela", "associated_with")
 
     question = (
-        f'Drug: "{drugName}" (RxCUI: {rxcui})\n'
+        f'Drug: "{drugName}"\n'
         f"Class: {className} [{classType}]\n"
         f"Relationship: {rela}\n\n"
         f"Does this clinical trial investigate, evaluate, or target this disease indication, "
