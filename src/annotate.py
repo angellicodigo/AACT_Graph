@@ -82,18 +82,12 @@ def format_trial_context(
         Formatted clinical context narrative string.
     """
     briefTitle = trialRecord.get("briefTitle") or trialRecord.get("officialTitle") or "Unspecified Title"
-    statusInfo = trialRecord.get("status", {})
-    overallStatus = statusInfo.get("overallStatus") or "Unspecified"
     conditions = trialRecord.get("conditions", [])
     condStr = ", ".join(conditions) if conditions else "None specified"
     summary = trialRecord.get("description", {}).get("briefSummary") or ""
-    if len(summary) > 500:
-        summary = summary[:500] + "..."
 
     return (
-        f"Trial ID: {nct}\n"
         f"Title: {briefTitle}\n"
-        f"Status: {overallStatus}\n"
         f"Conditions: {condStr}\n"
         f"Summary: {summary}"
     )
