@@ -130,3 +130,11 @@ def test_duplicate_candidate_names_keep_highest_score() -> None:
     aspirin = next(c for c in filtered if c["name"] == "Aspirin")
     assert aspirin["score"] == "95"
     assert aspirin["rxcui"] == "2"
+
+
+def test_match_probability_is_recorded(fake_rxnav) -> None:
+    """The probability Jev gave the chosen candidate is stored on each resolved intervention."""
+    llm = FakeAnnotationLLM(annotation_chooser)
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin", "DRUG")], maxEntries=100)
+    assert 0.5 < out[0]["matchProbability"] <= 1.0
+    assert out[0]["score"] == "80"  # RxNav's own score is unchanged and separate

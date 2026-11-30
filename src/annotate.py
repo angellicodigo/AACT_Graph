@@ -147,6 +147,7 @@ def resolve_trial_interventions(
         selectionRequestDrugs.append(drug)
 
     matchedCandidateByDrug: dict[tuple[str, str], Mapping[str, Any]] = {}
+    matchProbabilityByDrug: dict[tuple[str, str], float] = {}  # Jev's probability for the option it chose
     if selectionRequests:
         selectionResults = decide_jev_batch(llm, samplingParams, selectionRequests)
         for drug, result in zip(selectionRequestDrugs, selectionResults):
@@ -156,6 +157,7 @@ def resolve_trial_interventions(
             chosenCandidate = candidateByNameByDrug[drug].get(result.predictedOption)
             if chosenCandidate is not None:
                 matchedCandidateByDrug[drug] = chosenCandidate
+                matchProbabilityByDrug[drug] = float(result.probByOption.get(result.predictedOption, 0.0))
 
     # --- Call 2: Binary Class Scoring (evaluating each class independently) ----------------
     classRequests: list[JevRequest] = []
@@ -209,7 +211,8 @@ def resolve_trial_interventions(
             "interventionType": itype,
             "rxcui": str(cand["rxcui"]),
             "matchedName": str(cand.get("name") or rawName),
-            "score": str(cand.get("score") or "0"),
+            "score": str(cand.get("score") or "0"),  # RxNav's string-similarity score, not Jev's confidence
+            "matchProbability": round(matchProbabilityByDrug.get(drug, 0.0), 6),  # Jev's probability for this match
             "classes": normalizedScoresByDrug.get(drug, []),
         })
     return resolutions

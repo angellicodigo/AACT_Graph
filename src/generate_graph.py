@@ -876,6 +876,17 @@ def attach_condition_nodes_for_trial(
                 knownSharedNodes.add(nodeId)
 
 
+def parse_match_probability(value: Any) -> Optional[float]:
+    """Returns Jev's match probability as a float in [0, 1], or None when missing or invalid."""
+    try:
+        probability = float(value)
+    except (TypeError, ValueError):
+        return None
+    if probability != probability or not 0.0 <= probability <= 1.0:  # NaN or out of range
+        return None
+    return probability
+
+
 def attach_intervention_hierarchy_for_trial(
     graph: nx.Graph,
     nct: str,
@@ -920,7 +931,20 @@ def attach_intervention_hierarchy_for_trial(
             name=matchedName,
             nct_id=nct,
         )
-        graph.add_edge(intNodeId, rxNodeId, edge_type="resolved_to", label="resolved_to")
+        # Weight the edge by Jev's probability for this match. Annotations written before this field existed
+        # have no matchProbability, so those edges simply carry no weight.
+        matchProbability = parse_match_probability(item.get("matchProbability"))
+        if matchProbability is None:
+            graph.add_edge(intNodeId, rxNodeId, edge_type="resolved_to", label="resolved_to")
+        else:
+            graph.add_edge(
+                intNodeId,
+                rxNodeId,
+                edge_type="resolved_to",
+                weight=matchProbability,
+                score=matchProbability,
+                label=f"resolved_to ({matchProbability:.2f})",
+            )
         rxNodesByKey.setdefault(rxcui, []).append(rxNodeId)
 
         # Scoped RxClass nodes and weighted edges
