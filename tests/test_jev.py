@@ -697,3 +697,18 @@ def test_live_gemma_smoke_test_on_hardware_if_available() -> None:
     assert result.validMass >= 0.5
     assert result.isConfident is True
     assert result.predictedOption == "other_subject"
+
+
+def test_candidate_selection_prompt_does_not_show_rxcui() -> None:
+    """Candidates are listed by name only; the RxCUI is looked up afterwards from the chosen name."""
+    candidates = [
+        {"name": "Metformin 500 MG Oral Tablet", "rxcui": "861007", "score": "95"},
+        {"name": "Metformin", "rxcui": "6809", "score": "80"},
+    ]
+    req = jev.build_candidate_selection_request("Trial context", "Metformin 500mg", candidates)
+    prompt = jev.build_decision_prompt(req.context, req.question, req.options)
+
+    assert "(A) Metformin 500 MG Oral Tablet\n" in prompt
+    assert "(B) Metformin\n" in prompt
+    assert "861007" not in prompt and "6809" not in prompt and "RxCUI" not in prompt
+    assert "(C) None: None of the above / no valid match" in prompt

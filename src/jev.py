@@ -442,10 +442,8 @@ def build_candidate_selection_request(
         JevRequest populated with candidate name options and a final None option.
     """
     options: list[DecisionOption] = [
-        DecisionOption(
-            label=str(cand.get("name") or f"Concept_{i}"),
-            description=f"RxCUI {cand.get('rxcui', 'unknown')}",
-        )
+        # the RxCUI is deliberately not shown to Jev; candidates are matched back by name
+        DecisionOption(label=str(cand.get("name") or f"Concept_{i}"))
         for i, cand in enumerate(candidates)
     ]
     options.append(DecisionOption(label="None", description="None of the above / no valid match"))
