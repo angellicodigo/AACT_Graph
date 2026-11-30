@@ -35,6 +35,58 @@ _COMBINATION_SPLIT_PATTERN = re.compile(
 )
 
 
+def _is_word_internal_apostrophe(chars: Sequence[str], index: int) -> bool:
+    """True for an apostrophe between two letters or digits, as in "Crohn's" or "5'-aza"."""
+    return (
+        0 < index < len(chars) - 1
+        and chars[index - 1].isalnum()
+        and chars[index + 1].isalnum()
+    )
+
+
+def remove_unbalanced_delimiters(rawText: str) -> str:
+    """Deletes brackets and quotes that have no partner: a stray ')' or ']' with no opener, a '(' or '['
+    that is never closed, and a '"' or "'" left unpaired.
+
+    Balanced pairs such as "Ribavirin (RBV)" are kept. An apostrophe inside a word ("Crohn's") is not a quote.
+    Each deleted character becomes a space, so "Actemra]" gives "Actemra" and "Drug(A" gives "Drug A".
+
+    Inputs:
+        rawText: Intervention string, usually already passed through clean_bad_symbols.
+    Outputs:
+        The string without unbalanced delimiters, whitespace collapsed and edge punctuation trimmed.
+    """
+    if not rawText:
+        return ""
+    chars = list(rawText)
+    unbalancedIndexes: set[int] = set()
+
+    for opener, closer in (("(", ")"), ("[", "]")):
+        openIndexes: list[int] = []
+        for index, ch in enumerate(chars):
+            if ch == opener:
+                openIndexes.append(index)
+            elif ch == closer:
+                if openIndexes:
+                    openIndexes.pop()
+                else:
+                    unbalancedIndexes.add(index)  # closer with no opener
+        unbalancedIndexes.update(openIndexes)  # opener never closed
+
+    for quote in ('"', "'"):
+        quoteIndexes = [
+            index for index, ch in enumerate(chars)
+            if ch == quote and not (quote == "'" and _is_word_internal_apostrophe(chars, index))
+        ]
+        if len(quoteIndexes) % 2 == 1:
+            unbalancedIndexes.add(quoteIndexes[-1])  # quotes pair up in order, so the last one is the odd one out
+
+    if not unbalancedIndexes:
+        return rawText
+    kept = "".join(" " if index in unbalancedIndexes else ch for index, ch in enumerate(chars))
+    return re.sub(r"\s+", " ", kept).strip().strip(" \t\"'`;:,.")
+
+
 def clean_bad_symbols(rawText: str) -> str:
     """Removes bad symbols, normalizes Unicode characters, and standardizes punctuation.
 
@@ -53,7 +105,7 @@ def clean_bad_symbols(rawText: str) -> str:
         for ch in standardizedPunctuation
     )
     collapsedWhitespace = re.sub(r"\s+", " ", withoutControlChars).strip()
-    return collapsedWhitespace.strip(" \t\"'`;:,.")
+    return remove_unbalanced_delimiters(collapsedWhitespace.strip(" \t\"'`;:,."))
 
 
 def is_sentinel_or_empty(rawText: Optional[str]) -> bool:
@@ -106,7 +158,8 @@ def split_intervention_combinations(rawText: str) -> list[str]:
 
     validComponents: list[str] = []
     for part in splitParts:
-        strippedPart = part.strip(" \t\"'`;:,.+-/")
+        # splitting can cut a bracket pair in half, e.g. "Drug (A + B)" -> "Drug (A", "B)"
+        strippedPart = remove_unbalanced_delimiters(part.strip(" \t\"'`;:,.+-/"))
         if not is_sentinel_or_empty(strippedPart):
             validComponents.append(strippedPart)
 

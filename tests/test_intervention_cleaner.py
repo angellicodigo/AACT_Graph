@@ -89,3 +89,31 @@ def test_prepare_interventions_pipeline() -> None:
         ("Paclitaxel", "DRUG"),
         ("Carboplatin", "DRUG"),
     ]
+
+
+def test_unbalanced_brackets_and_quotes_are_removed() -> None:
+    from intervention_cleaner import remove_unbalanced_delimiters as fix
+
+    assert fix("Actemra]") == "Actemra"                      # closer with no opener
+    assert fix("Aspirin) 81 mg") == "Aspirin 81 mg"
+    assert fix("Aspirin (81 mg") == "Aspirin 81 mg"          # opener never closed
+    assert fix("Drug [A") == "Drug A"
+    assert fix('Aspirin" 81mg') == "Aspirin 81mg"            # unpaired double quote
+    assert fix("Aspirin' 81mg") == "Aspirin 81mg"            # unpaired single quote
+    assert fix("Drug(A") == "Drug A"                         # no words glued together
+
+
+def test_balanced_delimiters_and_apostrophes_are_kept() -> None:
+    from intervention_cleaner import remove_unbalanced_delimiters as fix
+
+    assert fix("Ribavirin (RBV)") == "Ribavirin (RBV)"
+    assert fix("Drug [A] (B)") == "Drug [A] (B)"
+    assert fix('"Aspirin" and "Ibuprofen"') == '"Aspirin" and "Ibuprofen"'
+    assert fix("Crohn's disease drug") == "Crohn's disease drug"
+    assert fix("") == ""
+
+
+def test_cleaner_pipeline_applies_the_check_and_splitting_does_not_leave_strays() -> None:
+    assert clean_bad_symbols("Actemra]") == "Actemra"
+    assert prepare_interventions([("Drug (A + B)", "DRUG")]) == [("Drug A", "DRUG"), ("B", "DRUG")]
+    assert prepare_interventions([("Comparator: Placebo)", "DRUG")]) == [("Comparator: Placebo", "DRUG")]
