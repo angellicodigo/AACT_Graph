@@ -877,12 +877,12 @@ def attach_condition_nodes_for_trial(
 
 
 def parse_match_probability(value: Any) -> Optional[float]:
-    """Returns Jev's match probability as a float in [0, 1], or None when missing or invalid."""
+    """Returns the match probability: a float in [0, 1], -1.0 for an exact-name match, None when missing/invalid."""
     try:
         probability = float(value)
     except (TypeError, ValueError):
         return None
-    if probability != probability or not 0.0 <= probability <= 1.0:  # NaN or out of range
+    if probability != probability or not (probability == -1.0 or 0.0 <= probability <= 1.0):  # NaN or out of range
         return None
     return probability
 
@@ -941,9 +941,8 @@ def attach_intervention_hierarchy_for_trial(
                 intNodeId,
                 rxNodeId,
                 edge_type="resolved_to",
-                weight=matchProbability,
-                score=matchProbability,
-                label=f"resolved_to ({matchProbability:.2f})",
+                weight=matchProbability,  # -1 marks an exact name match (Jev was not asked)
+                label="resolved_to (exact)" if matchProbability == -1.0 else f"resolved_to ({matchProbability:.2f})",
             )
         rxNodesByKey.setdefault(rxcui, []).append(rxNodeId)
 
@@ -983,7 +982,6 @@ def attach_intervention_hierarchy_for_trial(
                 weight=score,
                 edge_type=rela,
                 rela=rela,
-                score=score,
                 label=f"{rela} ({score:.2f})",
                 class_type=classType,
             )

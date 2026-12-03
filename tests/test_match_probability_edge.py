@@ -26,7 +26,20 @@ def test_resolved_to_edge_is_weighted_by_match_probability():
     graph = build([{"rawName": "Metformin", "rxcui": "6809", "matchedName": "Metformin", "matchProbability": 0.83, "classes": []}])
     edge = graph.edges["int_NCT1_0", "rx_NCT1_0_6809"]
     assert edge["edge_type"] == "resolved_to"
-    assert edge["weight"] == 0.83 and edge["score"] == 0.83
+    assert edge["weight"] == 0.83 and "score" not in edge
+
+
+def test_exact_match_edge_has_weight_minus_one():
+    graph = build([{"rawName": "Naltrexone", "rxcui": "7243", "matchedName": "Naltrexone", "matchProbability": -1.0, "classes": []}])
+    edge = graph.edges["int_NCT1_0", "rx_NCT1_0_7243"]
+    assert edge["weight"] == -1.0 and edge["label"] == "resolved_to (exact)"
+
+
+def test_class_edge_has_weight_but_no_score():
+    cls = {"classId": "D1", "className": "Diabetes", "classType": "DISEASE", "rela": "may_treat", "score": 0.7}
+    graph = build([{"rawName": "Metformin", "rxcui": "6809", "matchedName": "Metformin", "matchProbability": 0.9, "classes": [cls]}])
+    edge = graph.edges["rx_NCT1_0_6809", "class_NCT1_D1_may_treat"]
+    assert edge["weight"] == 0.7 and "score" not in edge
 
 
 def test_older_annotations_without_probability_still_load():

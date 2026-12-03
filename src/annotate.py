@@ -93,6 +93,36 @@ def format_trial_context(
     )
 
 
+# Stored as matchProbability when the RxCUI was chosen by exact name match instead of by Jev
+EXACT_MATCH_PROBABILITY = -1.0
+
+
+def find_exact_name_match(
+    rawName: str, rawCandidates: Sequence[Mapping[str, Any]]
+) -> Optional[Mapping[str, Any]]:
+    """Returns the RxNav candidate whose name equals the raw intervention string (case-insensitive), or None.
+
+    Every candidate RxNav returned is compared, not only the ones Jev would see. When several RxCUIs share
+    that name, the one with the highest RxNav score wins.
+    """
+    target = rawName.strip().lower()
+    if not target:
+        return None
+    best: Optional[Mapping[str, Any]] = None
+    bestScore = -1.0
+    for cand in rawCandidates:
+        name = str(cand.get("name") or "").strip().lower()
+        if name != target or not str(cand.get("rxcui") or "").strip():
+            continue
+        try:
+            score = float(cand.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if score > bestScore:
+            best, bestScore = cand, score
+    return best
+
+
 def resolve_trial_interventions(
     llm: Any,
     samplingParams: Any,
@@ -126,10 +156,17 @@ def resolve_trial_interventions(
     selectionRequests: list[JevRequest] = []
     selectionRequestDrugs: list[tuple[str, str]] = []
 
+    exactMatchByDrug: dict[tuple[str, str], Mapping[str, Any]] = {}
+
     for drug in uniqueDrugs:
         rawName, _ = drug
         matchResult = getApproximateMatch(rawName, maxEntries=maxEntries)
         rawCandidates = matchResult.get("candidates", []) if matchResult else []
+        # An RxNav name identical to the raw string (ignoring case) is used directly, without asking Jev
+        exactCandidate = find_exact_name_match(rawName, rawCandidates)
+        if exactCandidate is not None:
+            exactMatchByDrug[drug] = exactCandidate
+            continue
         topCandidates = filter_top_candidates(rawCandidates, maxCount=maxCandidates)
         if not topCandidates:
             continue
@@ -142,6 +179,9 @@ def resolve_trial_interventions(
 
     matchedCandidateByDrug: dict[tuple[str, str], Mapping[str, Any]] = {}
     matchProbabilityByDrug: dict[tuple[str, str], float] = {}  # Jev's probability for the option it chose
+    for drug, exactCandidate in exactMatchByDrug.items():
+        matchedCandidateByDrug[drug] = exactCandidate
+        matchProbabilityByDrug[drug] = EXACT_MATCH_PROBABILITY
     if selectionRequests:
         selectionResults = decide_jev_batch(llm, samplingParams, selectionRequests)
         for drug, result in zip(selectionRequestDrugs, selectionResults):

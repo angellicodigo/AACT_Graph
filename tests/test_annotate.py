@@ -135,6 +135,27 @@ def test_duplicate_candidate_names_keep_highest_score() -> None:
 def test_match_probability_is_recorded(fake_rxnav) -> None:
     """The probability Jev gave the chosen candidate is stored on each resolved intervention."""
     llm = FakeAnnotationLLM(annotation_chooser)
-    out = ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin", "DRUG")], maxEntries=100)
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin 500mg", "DRUG")], maxEntries=100)
     assert 0.5 < out[0]["matchProbability"] <= 1.0
     assert out[0]["score"] == "80"  # RxNav's own score is unchanged and separate
+
+
+def test_exact_name_match_skips_jev_and_uses_minus_one(monkeypatch) -> None:
+    """A candidate named like the raw string (any case) is used directly, even if not in Jev's top list."""
+    monkeypatch.setattr(ann, "getApproximateMatch", lambda n, maxEntries=100: {
+        "candidates": [
+            {"rxcui": "1156982", "name": "naltrexone Oral Product", "score": "90"},
+            {"rxcui": "7243", "name": "Naltrexone", "score": "70"},
+        ]
+    })
+    monkeypatch.setattr(ann, "getRxClassesByRxcui", lambda rxcui, relaSource="MEDRT": [])
+    llm = FakeAnnotationLLM(lambda p: "None")
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("naltrexone", "DRUG")], maxEntries=100)
+    assert llm.chat_calls == 0
+    assert out[0]["rxcui"] == "7243" and out[0]["matchProbability"] == -1.0
+
+
+def test_no_exact_match_falls_back_to_jev(fake_rxnav) -> None:
+    llm = FakeAnnotationLLM(annotation_chooser)
+    out = ann.resolve_trial_interventions(llm, None, "ctx", [("Metformin 500mg", "DRUG")], maxEntries=100)
+    assert llm.chat_calls >= 1 and 0.5 < out[0]["matchProbability"] <= 1.0
